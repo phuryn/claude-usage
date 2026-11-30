@@ -12,3 +12,7 @@ vitest.config.ts
 # Bigger source-of-truth icon kept in-repo for marketplace listing / refs;
 # the runtime extension only needs resources/icon.png.
 resources/icon_large.png
+# Icon sources and design notes: icon-tile.svg renders icon.png and
+# icon_large.png; ICON.md defines the mark. Neither is needed at runtime.
+resources/icon-tile.svg
+resources/ICON.md
