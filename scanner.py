@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 # runtime version has to live here as a constant. Keep this in lockstep with the
 # top CHANGELOG heading and vscode-extension/package.json (a parity test guards
 # all three; see tests/test_version.py).
-VERSION = "1.5.6"
+VERSION = "1.5.7"
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
@@ -59,6 +59,7 @@ def init_db(conn):
             total_output_tokens     INTEGER DEFAULT 0,
             total_cache_read        INTEGER DEFAULT 0,
             total_cache_creation    INTEGER DEFAULT 0,
+            total_cache_creation_1h INTEGER DEFAULT 0,
             model           TEXT,
             turn_count      INTEGER DEFAULT 0,
             topic           TEXT
@@ -73,6 +74,7 @@ def init_db(conn):
             output_tokens           INTEGER DEFAULT 0,
             cache_read_tokens       INTEGER DEFAULT 0,
             cache_creation_tokens   INTEGER DEFAULT 0,
+            cache_creation_1h_tokens INTEGER DEFAULT 0,
             tool_name               TEXT,
             cwd                     TEXT,
             message_id              TEXT,
@@ -115,6 +117,11 @@ def init_db(conn):
     # Subagent attribution columns (added in a later schema version)
     _ensure_column(conn, "turns", "is_subagent", "INTEGER DEFAULT 0")
     _ensure_column(conn, "turns", "agent_id", "TEXT")
+    # The 1-hour-TTL share of cache_creation_tokens, billed at 2x input instead
+    # of 1.25x. Rows scanned before it existed are filled once by
+    # _backfill_cache_1h (scan(), schema_meta 'cache_1h_backfill_done').
+    _ensure_column(conn, "turns", "cache_creation_1h_tokens", "INTEGER DEFAULT 0")
+    _ensure_column(conn, "sessions", "total_cache_creation_1h", "INTEGER DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_subagent ON turns(is_subagent)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_agent_id ON turns(agent_id)")
     # Session topic (from custom-title / ai-title records; added in a later
@@ -221,6 +228,152 @@ def _backfill_topics(conn, jsonl_files):
     return len(titles)
 
 
+def _backfill_agent_types(conn, jsonl_files):
+    """One-time backfill of subagent names for a DB scanned before attribution.
+
+    Same shape as _backfill_topics: files already in processed_files are skipped
+    by an incremental scan, so their ``attributionAgent`` records are never seen
+    and those agents keep rendering as 'unknown'. Re-read just those records
+    (turns are left untouched, so token totals cannot drift) and name any agent
+    that has no name yet — including agents with no ``agents`` row at all, which
+    is the usual case for background dispatches. Runs once, gated by a flag in
+    schema_meta (see scan()). Returns the number of agents named.
+    """
+    # Fresh DB: the main scan reads attributionAgent itself, so don't read
+    # every transcript twice on the first run.
+    if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone() is None:
+        return 0
+    named = {r["agent_id"] for r in conn.execute(
+        "SELECT agent_id FROM agents WHERE agent_type IS NOT NULL AND agent_type != ''")}
+
+    found = {}  # agent_id -> agent_type
+    for filepath in jsonl_files:
+        try:
+            with open(filepath, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    # Cheap prefilter: skip JSON-parsing lines that cannot match.
+                    if "attributionAgent" not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    attribution = extract_agent_attribution(record)
+                    if attribution is None:
+                        continue
+                    if attribution["agent_id"] in named:
+                        continue
+                    found.setdefault(attribution["agent_id"], attribution["agent_type"])
+        except Exception as e:
+            print(f"  Warning: error reading {filepath}: {e}")
+
+    if found:
+        upsert_agents(conn, [
+            {"source": "attribution", "agent_id": aid, "agent_type": atype}
+            for aid, atype in found.items()
+        ])
+        conn.commit()
+    return len(found)
+
+
+def _recompute_session_totals(conn):
+    """Set every session's token totals to the sums of its turns."""
+    conn.execute("""
+        UPDATE sessions SET
+            total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_creation_1h = COALESCE((SELECT SUM(cache_creation_1h_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.session_id), 0)
+    """)
+
+
+def _repair_unknown_projects(conn):
+    """Name sessions still filed under project 'unknown' from their turns' cwd.
+
+    Follow-up to the parse fix for sessions whose first record carries no cwd
+    (a title record): that fix only helps sessions scanned from now on, while
+    sessions stored by an older build keep 'unknown' unless their transcript
+    grows. Turns store cwd, so the earliest one with a cwd names the session
+    without re-reading any file. Cheap enough to run every scan: it touches
+    only sessions still named 'unknown'. Returns the number renamed.
+    """
+    rows = conn.execute("""
+        SELECT s.session_id,
+               (SELECT t.cwd FROM turns t
+                 WHERE t.session_id = s.session_id AND t.cwd IS NOT NULL AND t.cwd != ''
+                 ORDER BY t.timestamp LIMIT 1) AS cwd
+        FROM sessions s
+        WHERE s.project_name = 'unknown' OR s.project_name IS NULL OR s.project_name = ''
+    """).fetchall()
+    fixed = [(project_name_from_cwd(r["cwd"]), r["session_id"]) for r in rows if r["cwd"]]
+    if fixed:
+        conn.executemany("UPDATE sessions SET project_name = ? WHERE session_id = ?", fixed)
+    return len(fixed)
+
+
+def _cache_1h_tokens(usage):
+    """The 1-hour-TTL share of a response's cache writes (0 when not split)."""
+    breakdown = usage.get("cache_creation") if isinstance(usage, dict) else None
+    if not isinstance(breakdown, dict):
+        return 0
+    return breakdown.get("ephemeral_1h_input_tokens", 0) or 0
+
+
+def _backfill_cache_1h(conn, jsonl_files):
+    """One-time backfill of the 1-hour cache-write split for a DB scanned before
+    cache_creation_1h_tokens existed.
+
+    Same shape as _backfill_topics: an incremental scan skips files already in
+    processed_files, so their turns would keep 0 and every cache write would
+    stay priced at the 5-minute rate. Re-read the usage records of those files
+    and set only that column (clamped to the turn's cache writes), so no other
+    total can drift; the last record per message wins, as in parse_jsonl_file.
+    Transcripts already deleted from disk can't be re-read, so their turns keep
+    the old price. Runs once, gated by a flag in schema_meta (see scan()).
+    Returns the number of turns updated.
+    """
+    if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone() is None:
+        return 0
+    updated = 0
+    for filepath in jsonl_files:
+        found = {}  # message_id -> 1h tokens; all records of a message share a file
+        try:
+            with open(filepath, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    # Cheap prefilter: only responses that report the split.
+                    if "ephemeral_1h_input_tokens" not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, dict) or record.get("type") != "assistant":
+                        continue
+                    msg = record.get("message")
+                    if not isinstance(msg, dict) or not msg.get("id"):
+                        continue
+                    found[msg["id"]] = _cache_1h_tokens(msg.get("usage"))
+        except Exception as e:
+            print(f"  Warning: error reading {filepath}: {e}")
+            continue
+        rows = [(tokens, mid) for mid, tokens in found.items() if tokens > 0]
+        if rows:
+            # The two message_id terms repeat the unique index's WHERE so SQLite
+            # can use that partial index instead of scanning turns per row.
+            cur = conn.executemany("""
+                UPDATE turns SET cache_creation_1h_tokens = MIN(?, cache_creation_tokens)
+                WHERE message_id = ? AND message_id IS NOT NULL AND message_id != ''
+            """, rows)
+            if cur.rowcount and cur.rowcount > 0:
+                updated += cur.rowcount
+    if updated:
+        _recompute_session_totals(conn)
+    conn.commit()
+    return updated
+
+
 def project_name_from_cwd(cwd):
     """Derive a friendly project name from cwd path."""
     if not cwd:
@@ -278,6 +431,7 @@ def extract_agent_dispatch(record):
     if not agent_id or not agent_type:
         return None
     return {
+        "source": "dispatch",
         "agent_id": agent_id,
         "agent_type": agent_type,
         "dispatched_in_session": record.get("sessionId"),
@@ -289,29 +443,76 @@ def extract_agent_dispatch(record):
     }
 
 
+def extract_agent_attribution(record):
+    """Pull the subagent's name off one of its *own* transcript records.
+
+    ``extract_agent_dispatch`` reads the parent's closing ``toolUseResult``,
+    which only carries ``agentType`` when the dispatch ran synchronously and
+    completed. A background dispatch (``isAsync``) logs a launch record with
+    ``status: 'async_launched'`` and no ``agentType`` at all, so those agents
+    end up with no row in ``agents`` and render as 'unknown'.
+
+    Every assistant record inside the subagent's own jsonl carries
+    ``attributionAgent`` (the same human-readable name: 'general-purpose',
+    'Explore', a plugin agent like 'health:coach') alongside ``agentId``, so
+    the name is recoverable regardless of how the dispatch was launched or
+    whether it ever finished. This yields a name-only record; the parent's
+    dispatch record remains the source for stats and status.
+    """
+    agent_type = record.get("attributionAgent")
+    if not agent_type:
+        return None
+    agent_id = record_agent_id(record)
+    if not agent_id:
+        return None
+    return {"source": "attribution", "agent_id": agent_id, "agent_type": agent_type}
+
+
 def upsert_agents(conn, agents):
-    """Insert or update agent dispatch metadata. Last write wins per agent_id."""
+    """Insert or update agent metadata, routed by each record's ``source``.
+
+    Full dispatch records (from the parent's ``toolUseResult``) overwrite every
+    column — last write wins per agent_id, as before. Attribution records carry
+    a name only, and never clobber a name already learned from a dispatch.
+    Dispatches are applied first so that ordering is independent of the order
+    files happen to be scanned in.
+    """
     if not agents:
         return
-    conn.executemany("""
-        INSERT INTO agents
-            (agent_id, agent_type, dispatched_in_session, completed_at,
-             status, total_tokens, total_duration_ms, tool_use_count)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(agent_id) DO UPDATE SET
-            agent_type            = excluded.agent_type,
-            dispatched_in_session = excluded.dispatched_in_session,
-            completed_at          = excluded.completed_at,
-            status                = excluded.status,
-            total_tokens          = excluded.total_tokens,
-            total_duration_ms     = excluded.total_duration_ms,
-            tool_use_count        = excluded.tool_use_count
-    """, [
-        (a["agent_id"], a["agent_type"], a.get("dispatched_in_session"),
-         a.get("completed_at"), a.get("status"),
-         a.get("total_tokens"), a.get("total_duration_ms"), a.get("tool_use_count"))
-        for a in agents
-    ])
+
+    dispatches = [a for a in agents if a.get("source", "dispatch") != "attribution"]
+    attributions = [a for a in agents if a.get("source") == "attribution"]
+
+    if dispatches:
+        conn.executemany("""
+            INSERT INTO agents
+                (agent_id, agent_type, dispatched_in_session, completed_at,
+                 status, total_tokens, total_duration_ms, tool_use_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                agent_type            = excluded.agent_type,
+                dispatched_in_session = excluded.dispatched_in_session,
+                completed_at          = excluded.completed_at,
+                status                = excluded.status,
+                total_tokens          = excluded.total_tokens,
+                total_duration_ms     = excluded.total_duration_ms,
+                tool_use_count        = excluded.tool_use_count
+        """, [
+            (a["agent_id"], a["agent_type"], a.get("dispatched_in_session"),
+             a.get("completed_at"), a.get("status"),
+             a.get("total_tokens"), a.get("total_duration_ms"), a.get("tool_use_count"))
+            for a in dispatches
+        ])
+
+    if attributions:
+        # COALESCE(NULLIF(...)) keeps an existing dispatch-derived name; it only
+        # fills a row that has none (or that this statement just created).
+        conn.executemany("""
+            INSERT INTO agents (agent_id, agent_type)
+            VALUES (?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                agent_type = COALESCE(NULLIF(agents.agent_type, ''), excluded.agent_type)
+        """, [(a["agent_id"], a["agent_type"]) for a in attributions])
 
 
 def parse_jsonl_file(filepath):
@@ -372,6 +573,10 @@ def parse_jsonl_file(filepath):
                     if dispatch is not None:
                         agents[dispatch["agent_id"]] = dispatch
 
+                attribution = extract_agent_attribution(record)
+                if attribution is not None:
+                    agents.setdefault(attribution["agent_id"], attribution)
+
                 timestamp = record.get("timestamp", "")
                 cwd = record.get("cwd", "")
                 git_branch = record.get("gitBranch", "")
@@ -389,6 +594,11 @@ def parse_jsonl_file(filepath):
                     }
                 else:
                     meta = session_meta[session_id]
+                    # A session first seen via a title record (custom-title /
+                    # ai-title carry no cwd) was created as "unknown"; adopt the
+                    # project from the first record that does carry a cwd.
+                    if cwd and meta["project_name"] == "unknown":
+                        meta["project_name"] = project_name_from_cwd(cwd)
                     if timestamp and (not meta["first_timestamp"] or timestamp < meta["first_timestamp"]):
                         meta["first_timestamp"] = timestamp
                     if timestamp and (not meta["last_timestamp"] or timestamp > meta["last_timestamp"]):
@@ -406,6 +616,12 @@ def parse_jsonl_file(filepath):
                     output_tokens = usage.get("output_tokens", 0) or 0
                     cache_read = usage.get("cache_read_input_tokens", 0) or 0
                     cache_creation = usage.get("cache_creation_input_tokens", 0) or 0
+                    # Cache writes bill at 1.25x input for the 5-minute TTL and 2x
+                    # for the 1-hour TTL. Older logs carry no breakdown, in which
+                    # case the whole bucket stays on the 5-minute rate as before.
+                    cache_creation_1h = _cache_1h_tokens(usage)
+                    if cache_creation_1h > cache_creation:
+                        cache_creation_1h = cache_creation
 
                     # Only record turns that have actual token usage
                     if input_tokens + output_tokens + cache_read + cache_creation == 0:
@@ -429,6 +645,7 @@ def parse_jsonl_file(filepath):
                         "output_tokens": output_tokens,
                         "cache_read_tokens": cache_read,
                         "cache_creation_tokens": cache_creation,
+                        "cache_creation_1h_tokens": cache_creation_1h,
                         "tool_name": tool_name,
                         "cwd": cwd,
                         "message_id": message_id,
@@ -458,6 +675,7 @@ def aggregate_sessions(session_metas, turns):
         "total_output_tokens": 0,
         "total_cache_read": 0,
         "total_cache_creation": 0,
+        "total_cache_creation_1h": 0,
         "turn_count": 0,
         "model": None,
     })
@@ -469,6 +687,7 @@ def aggregate_sessions(session_metas, turns):
         s["total_output_tokens"] += t["output_tokens"]
         s["total_cache_read"] += t["cache_read_tokens"]
         s["total_cache_creation"] += t["cache_creation_tokens"]
+        s["total_cache_creation_1h"] += t.get("cache_creation_1h_tokens", 0)
         s["turn_count"] += 1
         if t["model"]:
             session_model_counts[t["session_id"]][t["model"]] += 1
@@ -507,14 +726,15 @@ def upsert_sessions(conn, sessions):
                 INSERT INTO sessions
                     (session_id, project_name, first_timestamp, last_timestamp,
                      git_branch, total_input_tokens, total_output_tokens,
-                     total_cache_read, total_cache_creation, model, turn_count,
-                     topic)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     total_cache_read, total_cache_creation, total_cache_creation_1h,
+                     model, turn_count, topic)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 s["session_id"], s["project_name"], s["first_timestamp"],
                 s["last_timestamp"], s["git_branch"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
+                s.get("total_cache_creation_1h", 0),
                 s["model"], s["turn_count"], s.get("topic")
             ))
         else:
@@ -536,37 +756,69 @@ def upsert_sessions(conn, sessions):
             existing_topic = existing_row["topic"]
             topic_to_set = new_topic if new_topic else existing_topic
 
+            # A row created from a title-only prefix may carry project "unknown";
+            # a later chunk that saw a cwd gets to fill it in (never the reverse).
             conn.execute("""
                 UPDATE sessions SET
+                    project_name = COALESCE(NULLIF(project_name, 'unknown'), ?),
                     last_timestamp = MAX(last_timestamp, ?),
                     total_input_tokens = total_input_tokens + ?,
                     total_output_tokens = total_output_tokens + ?,
                     total_cache_read = total_cache_read + ?,
                     total_cache_creation = total_cache_creation + ?,
+                    total_cache_creation_1h = total_cache_creation_1h + ?,
                     turn_count = turn_count + ?,
                     model = ?,
                     topic = ?
                 WHERE session_id = ?
             """, (
+                s["project_name"],
                 s["last_timestamp"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
+                s.get("total_cache_creation_1h", 0),
                 s["turn_count"], model_to_set, topic_to_set,
                 s["session_id"]
             ))
 
 
 def insert_turns(conn, turns):
+    # A scan that lands mid-stream sees only the partial snapshots written so
+    # far for the response being generated, and stores the turn with those
+    # partial tallies. OR IGNORE then makes that first write permanent: every
+    # later scan re-reads the final record and drops it on the unique
+    # message_id index, so the turn stays frozen at the partial count and the
+    # end-of-scan recompute (see scan()) sums the frozen value.
+    #
+    # Upsert on the higher output_tokens instead. The record with the largest
+    # output is the complete one, verified on this repo's own corpus: of 2678
+    # message_ids with more than one record, all 2678 have the last record
+    # equal to the field-wise maximum. The row is updated in place and never
+    # deleted, so the append-only history the dashboard relies on is preserved.
     conn.executemany("""
-        INSERT OR IGNORE INTO turns
+        INSERT INTO turns
             (session_id, timestamp, model, input_tokens, output_tokens,
-             cache_read_tokens, cache_creation_tokens, tool_name, cwd, message_id,
-             is_subagent, agent_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
+             tool_name, cwd, message_id, is_subagent, agent_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(message_id) WHERE message_id IS NOT NULL AND message_id != ''
+        DO UPDATE SET
+            timestamp                = excluded.timestamp,
+            model                    = excluded.model,
+            input_tokens             = excluded.input_tokens,
+            output_tokens            = excluded.output_tokens,
+            cache_read_tokens        = excluded.cache_read_tokens,
+            cache_creation_tokens    = excluded.cache_creation_tokens,
+            cache_creation_1h_tokens = excluded.cache_creation_1h_tokens,
+            tool_name                = excluded.tool_name,
+            is_subagent              = excluded.is_subagent,
+            agent_id                 = excluded.agent_id
+        WHERE excluded.output_tokens > turns.output_tokens
     """, [
         (t["session_id"], t["timestamp"], t["model"],
          t["input_tokens"], t["output_tokens"],
          t["cache_read_tokens"], t["cache_creation_tokens"],
+         t.get("cache_creation_1h_tokens", 0),
          t["tool_name"], t["cwd"], t.get("message_id", ""),
          t.get("is_subagent", 0), t.get("agent_id"))
         for t in turns
@@ -605,6 +857,25 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         conn.commit()
         if verbose and filled:
             print(f"Backfilled topic for {filled} existing session(s).")
+
+    # One-time backfill of the 1-hour cache-write split for turns stored before
+    # the column existed (same gating as the topic backfill above).
+    if _meta_get(conn, "cache_1h_backfill_done") != "1":
+        filled = _backfill_cache_1h(conn, jsonl_files)
+        _meta_set(conn, "cache_1h_backfill_done", "1")
+        conn.commit()
+        if verbose and filled:
+            print(f"Backfilled the 1-hour cache-write split for {filled} existing turn(s).")
+
+    # Same for subagent names: DBs scanned before attributionAgent was read have
+    # unnamed agents (shown as 'unknown') that an incremental scan would never
+    # revisit. No-ops on a fresh DB, where the agents table is still empty.
+    if _meta_get(conn, "agent_type_backfill_done") != "1":
+        named = _backfill_agent_types(conn, jsonl_files)
+        _meta_set(conn, "agent_type_backfill_done", "1")
+        conn.commit()
+        if verbose and named:
+            print(f"Backfilled name for {named} existing subagent dispatch(es).")
 
     new_files = 0
     updated_files = 0
@@ -701,6 +972,10 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                             if dispatch is not None:
                                 agents[dispatch["agent_id"]] = dispatch
 
+                        attribution = extract_agent_attribution(record)
+                        if attribution is not None:
+                            agents.setdefault(attribution["agent_id"], attribution)
+
                         timestamp = record.get("timestamp", "")
                         cwd = record.get("cwd", "")
 
@@ -717,6 +992,8 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                             }
                         else:
                             meta = new_session_metas[session_id]
+                            if cwd and meta["project_name"] == "unknown":
+                                meta["project_name"] = project_name_from_cwd(cwd)
                             if timestamp and (not meta["last_timestamp"] or timestamp > meta["last_timestamp"]):
                                 meta["last_timestamp"] = timestamp
                             if timestamp and (not meta["first_timestamp"] or timestamp < meta["first_timestamp"]):
@@ -732,6 +1009,12 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                             output_tokens = usage.get("output_tokens", 0) or 0
                             cache_read = usage.get("cache_read_input_tokens", 0) or 0
                             cache_creation = usage.get("cache_creation_input_tokens", 0) or 0
+                            # Cache writes bill at 1.25x input for the 5-minute TTL and 2x
+                            # for the 1-hour TTL. Older logs carry no breakdown, in which
+                            # case the whole bucket stays on the 5-minute rate as before.
+                            cache_creation_1h = _cache_1h_tokens(usage)
+                            if cache_creation_1h > cache_creation:
+                                cache_creation_1h = cache_creation
 
                             if input_tokens + output_tokens + cache_read + cache_creation == 0:
                                 continue
@@ -753,6 +1036,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                                 "output_tokens": output_tokens,
                                 "cache_read_tokens": cache_read,
                                 "cache_creation_tokens": cache_creation,
+                                "cache_creation_1h_tokens": cache_creation_1h,
                                 "tool_name": tool_name,
                                 "cwd": cwd,
                                 "message_id": message_id,
@@ -795,17 +1079,13 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         conn.commit()
 
     # Recompute session totals from actual turns in DB.
-    # This ensures correctness when INSERT OR IGNORE skips duplicate turns
-    # but upsert_sessions had already added their tokens additively.
+    # This ensures correctness when insert_turns skips or replaces a duplicate
+    # turn but upsert_sessions had already added its tokens additively.
     if new_files or updated_files:
-        conn.execute("""
-            UPDATE sessions SET
-                total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.session_id), 0)
-        """)
+        _recompute_session_totals(conn)
+        conn.commit()
+
+    if _repair_unknown_projects(conn):
         conn.commit()
 
     if verbose:

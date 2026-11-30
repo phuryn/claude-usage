@@ -56,7 +56,7 @@ By default the scanner walks both `~/.claude/projects/` and the Xcode coding-ass
 - **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
 - **`processed_files`** — incremental-scan tracking: `(path, mtime, lines)`. A file is skipped if its mtime matches; if it grew, only lines past the stored `lines` count are processed.
 
-A conditional unique index on `turns.message_id` (where non-empty) lets `INSERT OR IGNORE` cheaply dedupe replays across rescans.
+A conditional unique index on `turns.message_id` (where non-empty) lets `insert_turns` dedupe replays across rescans with `INSERT ... ON CONFLICT(message_id) DO UPDATE ... WHERE excluded.output_tokens > turns.output_tokens`: a replay is ignored, but a later record of a message first stored mid-stream replaces its partial counts. A query that should use that partial index must repeat its `WHERE` (`message_id IS NOT NULL AND message_id != ''`), or SQLite scans the table.
 
 ### Non-obvious invariants
 
@@ -64,19 +64,21 @@ These three things will bite you if you don't know them:
 
 1. **Streaming dedupe by `message.id`.** Claude Code writes multiple JSONL records per API response — only the *last* one for a given `message.id` has the final usage tallies. `parse_jsonl_file` keeps the last record per `message_id` in a dict; earlier records are discarded. Don't sum across records of the same `message_id`.
 
-2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` uses `INSERT OR IGNORE` against the `message_id` unique index — so if a turn is a duplicate, session totals would drift. The final `UPDATE sessions ... (SELECT SUM ... FROM turns)` block reconciles this. Preserve it if you refactor scan logic.
+2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` skips or replaces a turn whose `message_id` is already stored — so session totals would drift. `_recompute_session_totals` (the `UPDATE sessions ... (SELECT SUM ... FROM turns)` block) reconciles this. Preserve it if you refactor scan logic.
 
 3. **Session primary model priority is opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
 
 ### Cost calculation
 
-Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). Aggregating tokens first and applying a single price is wrong for sessions that span multiple models.
+Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). Aggregating tokens first and applying a single price is wrong for sessions that span multiple models: sessions therefore carry a per-model `by_model` breakdown, priced by `sessionCost`.
+
+Cache writes come in two prices: the 5-minute lifetime at `cache_write` (1.25× input) and the 1-hour lifetime at 2× input. `turns.cache_creation_1h_tokens` holds the 1-hour share of `cache_creation_tokens`; every row the dashboard prices carries it as `cache_creation_1h`. In the dashboard, price rows through `rowCost(row)` / `sessionCost(session)`, never by passing token fields to `calcCost` by hand — that is how the 1-hour share was dropped at most call sites before v1.5.7.
 
 Pricing is duplicated in two places that **must stay in sync**:
 - [cli.py](cli.py) `PRICING` dict (Python)
 - [dashboard.py](dashboard.py) `PRICING` const inside `HTML_TEMPLATE` (JavaScript)
 
-`get_pricing` / `getPricing` resolve in three tiers: exact match → `startswith` (handles date-suffixed model IDs like `claude-opus-4-7-20260215`) → substring fallback on `opus` / `sonnet` / `haiku`. Models that don't match any tier return `None` and are billed at $0 (shown as `n/a`) — this is intentional so local/3rd-party models (gemma, glm, etc.) aren't charged at Sonnet rates.
+`get_pricing` / `getPricing` resolve in three tiers: exact match → the **longest** key the id starts with, where the key ends at a separator (handles date-suffixed IDs like `claude-opus-4-7-20260215`, and keeps `claude-fable-5-20260601` off `claude-fable-5-2`) → substring fallback on `fable` / `mythos` / `opus` / `sonnet` / `haiku`. Table order doesn't matter. `tests/test_dashboard.py` runs the dashboard's own `getPricing` in node against `get_pricing`, and compares all four prices of both tables. Models that don't match any tier return `None` and are billed at $0 (shown as `n/a`) — this is intentional so local/3rd-party models (gemma, glm, etc.) aren't charged at Sonnet rates.
 
 ### Dashboard server
 

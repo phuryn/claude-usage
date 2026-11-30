@@ -10,7 +10,7 @@ from pathlib import Path
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
-    _backfill_topics, _meta_get, _meta_set,
+    _backfill_topics, _backfill_cache_1h, _meta_get, _meta_set,
 )
 
 
@@ -323,6 +323,46 @@ class TestMessageIdDedupIntegration(unittest.TestCase):
         conn.close()
         # Should still be 1 turn (UNIQUE index prevents duplicate)
         self.assertEqual(count2, 1)
+
+    def test_scan_landing_mid_stream_is_corrected_by_the_next_scan(self):
+        """A turn stored from partial snapshots must not stay frozen.
+
+        Claude Code writes several records per response while it streams, and
+        only the last carries the final tallies. A scan that runs before the
+        response finishes stores the partial ones; the next scan reads the final
+        record and has to correct the turn rather than drop it on the unique
+        message_id index.
+        """
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=10) + "\n")
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=40) + "\n")
+        # Pin mtime so the second scan sees a changed file regardless of clock
+        # resolution on the runner.
+        os.utime(self.filepath, (1_000_000, 1_000_000))
+
+        scan(projects_dir=self.projects_dir.parent.parent,
+             db_path=self.db_path, verbose=False)
+
+        # The response finishes and its final record lands in the transcript.
+        with open(self.filepath, "a") as f:
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=900) + "\n")
+        os.utime(self.filepath, (1_000_100, 1_000_100))
+
+        scan(projects_dir=self.projects_dir.parent.parent,
+             db_path=self.db_path, verbose=False)
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        turns = conn.execute("SELECT * FROM turns").fetchall()
+        self.assertEqual(len(turns), 1, "the streaming records must stay one turn")
+        self.assertEqual(turns[0]["output_tokens"], 900)
+        session = conn.execute("SELECT * FROM sessions").fetchone()
+        self.assertEqual(session["total_output_tokens"], 900)
+        conn.close()
 
     def test_schema_migration_adds_message_id(self):
         """Existing DBs without message_id column should be upgraded."""
@@ -763,6 +803,76 @@ class TestSessionTopic(unittest.TestCase):
         self.assertIsNone(metas[0]["topic"])
 
 
+class TestProjectNameFromTitleFirstSession(unittest.TestCase):
+    """A session renamed with /rename starts its JSONL with a custom-title
+    record that carries no cwd. The project must still come from the first
+    record that has one, not stay "unknown" forever."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def _write_jsonl(self, lines):
+        path = os.path.join(self.tmpdir, "t.jsonl")
+        with open(path, "w") as f:
+            for line in lines:
+                f.write(line + "\n")
+        return path
+
+    def test_title_record_first_then_cwd_from_user_record(self):
+        path = self._write_jsonl([
+            _make_custom_title_record(title="Netomat-internal-net"),
+            _make_user_record(cwd="/home/user/netomat/homenet"),
+            _make_assistant_record(cwd="/home/user/netomat/homenet"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "netomat/homenet")
+        self.assertEqual(metas[0]["topic"], "Netomat-internal-net")
+
+    def test_ai_title_first_then_cwd_from_assistant_record(self):
+        path = self._write_jsonl([
+            _make_ai_title_record(title="guess"),
+            _make_assistant_record(cwd="/home/user/clients/bbip"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "clients/bbip")
+
+    def test_first_cwd_wins_over_later_different_cwd(self):
+        path = self._write_jsonl([
+            _make_custom_title_record(title="t"),
+            _make_user_record(cwd="/home/user/first/proj"),
+            _make_assistant_record(cwd="/home/user/other/dir"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "first/proj")
+
+    def test_scan_backfills_unknown_row_on_incremental_rescan(self):
+        # First scan sees only the title record + a cwd-less user record, so the
+        # row is stored as "unknown". The next chunk carries a cwd; the UPDATE
+        # path must fill the project in instead of keeping "unknown".
+        import time
+        projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        projects_dir.mkdir(parents=True)
+        db_path = Path(self.tmpdir) / "usage.db"
+        filepath = projects_dir / "sess-1.jsonl"
+        with open(filepath, "w") as f:
+            f.write(_make_custom_title_record(title="t") + "\n")
+            f.write(_make_assistant_record(cwd="", timestamp="2026-04-08T09:00:00Z") + "\n")
+        scan(projects_dir=projects_dir.parent.parent, db_path=db_path, verbose=False)
+        conn = sqlite3.connect(db_path)
+        self.assertEqual(conn.execute("SELECT project_name FROM sessions").fetchone()[0], "unknown")
+        conn.close()
+
+        time.sleep(0.05)
+        with open(filepath, "a") as f:
+            f.write(_make_assistant_record(cwd="/home/user/real/proj",
+                                           timestamp="2026-04-08T09:01:00Z",
+                                           message_id="msg-2") + "\n")
+        scan(projects_dir=projects_dir.parent.parent, db_path=db_path, verbose=False)
+        conn = sqlite3.connect(db_path)
+        self.assertEqual(conn.execute("SELECT project_name FROM sessions").fetchone()[0], "real/proj")
+        conn.close()
+
+
 class TestSessionTopicScan(unittest.TestCase):
     """Topic persistence through scan(): DB write, incremental capture, and the
     no-phantom-row guard (#147)."""
@@ -962,6 +1072,220 @@ class TestTopicBackfill(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='keep'").fetchone()[0], "existing")
         self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='fill'").fetchone()[0], "filled")
         conn.close()
+
+
+def _make_split_record(message_id, cache_5m, cache_1h, output_tokens=50,
+                       session_id="sess-1", timestamp="2026-11-20T10:00:00Z",
+                       model="claude-opus-5-5"):
+    """An assistant record whose usage splits cache writes by TTL, as Claude
+    Code logs them (usage.cache_creation.ephemeral_5m/1h_input_tokens)."""
+    return json.dumps({
+        "type": "assistant",
+        "sessionId": session_id,
+        "timestamp": timestamp,
+        "cwd": "/home/user/project",
+        "message": {
+            "id": message_id,
+            "model": model,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": output_tokens,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": cache_5m + cache_1h,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": cache_5m,
+                    "ephemeral_1h_input_tokens": cache_1h,
+                },
+            },
+            "content": [],
+        },
+    })
+
+
+class TestCache1hSplit(unittest.TestCase):
+    """#162: the 1-hour share of cache writes is stored per turn and per
+    session, kept current when a streamed message is re-read (#169), and
+    backfilled once for turns stored before the column existed."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        self.projects_dir.mkdir(parents=True)
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        self.filepath = self.projects_dir / "sess-1.jsonl"
+
+    def _write(self, lines, mode="w"):
+        with open(self.filepath, mode) as f:
+            for line in lines:
+                f.write(line + "\n")
+        # Make sure an append is seen as a change even on coarse mtime clocks.
+        st = os.stat(self.filepath)
+        os.utime(self.filepath, (st.st_atime, st.st_mtime + 5))
+
+    def _scan(self):
+        return scan(projects_dir=self.projects_dir.parent.parent,
+                    db_path=self.db_path, verbose=False)
+
+    def _query(self, sql, *args):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(sql, args).fetchall()
+        conn.close()
+        return rows
+
+    def _session(self):
+        return self._query("SELECT * FROM sessions WHERE session_id = 'sess-1'")[0]
+
+    def test_scan_stores_split_on_turn_and_session(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_tokens"], 1000)
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 800)
+
+    def test_incremental_append_adds_to_session_split(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._write([_make_split_record("msg-2", cache_5m=0, cache_1h=300,
+                                        timestamp="2026-11-20T10:05:00Z")], mode="a")
+        result = self._scan()
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 1100)
+
+    def test_reread_of_streamed_message_updates_split(self):
+        # The first scan sees only a partial streaming record; the final record
+        # for the same message arrives later with more output and the split.
+        self._write([_make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1)])
+        self._scan()
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50)],
+                    mode="a")
+        self._scan()
+        turns = self._query("SELECT * FROM turns")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["output_tokens"], 50)
+        self.assertEqual(turns[0]["cache_creation_1h_tokens"], 800)
+        session = self._session()
+        self.assertEqual(session["total_output_tokens"], 50)
+        self.assertEqual(session["total_cache_creation_1h"], 800)
+
+    def _reset_for_backfill(self):
+        """Simulate a DB scanned before the split existed: the column reads 0
+        and the one-time marker is armed again."""
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.execute("UPDATE sessions SET total_cache_creation_1h = 0")
+        conn.execute("DELETE FROM schema_meta WHERE key = 'cache_1h_backfill_done'")
+        conn.commit()
+        conn.close()
+
+    def test_backfill_fills_split_from_already_processed_file(self):
+        self._write([
+            _make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1),
+            _make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50),
+            _make_split_record("msg-2", cache_5m=100, cache_1h=0,
+                               timestamp="2026-11-20T10:05:00Z"),
+        ])
+        self._scan()
+        before = self._session()
+        self._reset_for_backfill()
+
+        result = self._scan()  # file unchanged -> skipped, but the backfill runs
+        self.assertEqual(result["skipped"], 1)
+        # The last record of msg-1 wins, as in the main parse.
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        after = self._session()
+        self.assertEqual(after["total_cache_creation_1h"], 800)
+        # Nothing else moved.
+        for col in ("total_input_tokens", "total_output_tokens", "total_cache_read",
+                    "total_cache_creation", "turn_count"):
+            self.assertEqual(after[col], before[col], col)
+
+        conn = get_db(self.db_path)
+        self.assertEqual(_meta_get(conn, "cache_1h_backfill_done"), "1")
+        conn.close()
+
+    def test_backfill_runs_only_once(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._reset_for_backfill()
+        self._scan()
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.commit()
+        conn.close()
+        self._scan()  # marker set: no second backfill
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 0)
+
+    def test_backfill_clamps_to_cache_writes_and_skips_fresh_db(self):
+        conn = get_db(self.db_path)
+        init_db(conn)
+        # Fresh DB: nothing to backfill, and the files aren't even read.
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 0)
+        insert_turns(conn, [{
+            "session_id": "sess-1", "timestamp": "2026-11-20T10:00:00Z",
+            "model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 50,
+            "cache_read_tokens": 0, "cache_creation_tokens": 500,
+            "tool_name": None, "cwd": "/tmp", "message_id": "msg-1",
+        }])
+        conn.commit()
+        # A record claiming more 1-hour tokens than the stored turn's writes.
+        self._write([_make_split_record("msg-1", cache_5m=0, cache_1h=900)])
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 1)
+        value = conn.execute(
+            "SELECT cache_creation_1h_tokens FROM turns WHERE message_id = 'msg-1'").fetchone()[0]
+        conn.close()
+        self.assertEqual(value, 500)
+
+
+class TestRepairUnknownProjects(unittest.TestCase):
+    """Sessions an older build stored as project 'unknown' are renamed from
+    their turns' cwd on the next scan, with no file re-read."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        conn = get_db(self.db_path)
+        init_db(conn)
+        for sid in ("s-fixable", "s-no-cwd", "s-named"):
+            upsert_sessions(conn, [{
+                "session_id": sid,
+                "project_name": "user/kept" if sid == "s-named" else "unknown",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "", "model": "claude-opus-5-5",
+                "total_input_tokens": 0, "total_output_tokens": 0,
+                "total_cache_read": 0, "total_cache_creation": 0, "turn_count": 0,
+            }])
+        insert_turns(conn, [
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:30:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/later", "message_id": "m2"},
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/first", "message_id": "m1"},
+            {"session_id": "s-no-cwd", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "", "message_id": "m3"},
+        ])
+        conn.commit()
+        conn.close()
+
+    def test_scan_renames_unknown_sessions_from_earliest_turn_cwd(self):
+        empty = Path(self.tmpdir) / "projects"
+        empty.mkdir()
+        scan(projects_dir=empty, db_path=self.db_path, verbose=False)
+        conn = sqlite3.connect(self.db_path)
+        names = dict(conn.execute("SELECT session_id, project_name FROM sessions"))
+        conn.close()
+        self.assertEqual(names["s-fixable"], "user/first")
+        self.assertEqual(names["s-no-cwd"], "unknown")   # nothing to go on
+        self.assertEqual(names["s-named"], "user/kept")  # never touched
 
 
 if __name__ == "__main__":

@@ -6,9 +6,9 @@ class ClaudeUsage < Formula
   # sha256 would be uncomputable (the tarball would contain this very hash).
   # It therefore tracks one release behind by design — bump to the prior tag
   # each release. See AGENTS.md "Homebrew formula and self-referential SHA".
-  url "https://github.com/phuryn/claude-usage/archive/refs/tags/v1.5.5.tar.gz"
-  version "1.5.5"
-  sha256 "d56763c4742a0903cdf1e465a8b8e7e03ae6283c7d22a86e8729eee77a39c315"
+  url "https://github.com/phuryn/claude-usage/archive/refs/tags/v1.5.6.tar.gz"
+  version "1.5.6"
+  sha256 "21a44ea0a126ee03d93365bc88cd4b50f02d4578a30d0ccccb9c6f91a0ed3dfd"
   license "MIT"
   head "https://github.com/phuryn/claude-usage.git", branch: "main"
 
