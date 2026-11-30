@@ -1072,7 +1072,9 @@ function shortModelName(m) {
   else if (ml.includes('sonnet')) family = 'Sonnet';
   else if (ml.includes('haiku'))  family = 'Haiku';
   if (family) {
-    const two = m.match(/(\d+)[._-](\d+)/);
+    // Minor version is 1-2 digits, so a date suffix ("claude-sonnet-4-20250514")
+    // isn't read as one.
+    const two = m.match(/(\d+)[._-](\d{1,2})(?!\d)/);
     if (two) return family + ' ' + two[1] + '.' + two[2];
     const one = m.match(/(\d+)/);
     return one ? family + ' ' + one[1] : family;

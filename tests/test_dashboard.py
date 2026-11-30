@@ -516,6 +516,29 @@ class TestHTMLTemplate(unittest.TestCase):
                     input=code, capture_output=True, text=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr[-1500:])
 
+    def test_short_model_name_ignores_date_suffix(self):
+        """The model filter's compact label: a date suffix is not a minor
+        version ("claude-sonnet-4-20250514" is Sonnet 4, not Sonnet 4.20250514)."""
+        import json, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = HTML_TEMPLATE.index("function shortModelName(")
+        end = HTML_TEMPLATE.index("\n}\n", start) + 3
+        cases = {
+            "claude-opus-5-5": "Opus 5.5",
+            "claude-fable-5-2": "Fable 5.2",
+            "claude-sonnet-5-5-20261001": "Sonnet 5.5",
+            "claude-fable-5-20260601": "Fable 5",
+            "claude-sonnet-4-20250514": "Sonnet 4",
+            "claude-haiku-4-5-20251001": "Haiku 4.5",
+            "glm-5.4": "glm-5.4",
+        }
+        script = (HTML_TEMPLATE[start:end] + ";console.log(JSON.stringify("
+                  + json.dumps(list(cases)) + ".map(shortModelName)));")
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(dict(zip(cases, json.loads(out))), cases)
+
     def test_hourly_chart_canvas_present(self):
         """Hourly distribution chart has a canvas + TZ toggle."""
         self.assertIn('id="chart-hourly"', HTML_TEMPLATE)
