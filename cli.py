@@ -19,33 +19,39 @@ from scanner import VERSION
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
 PRICING = {
-    # Fable / Mythos — Anthropic's most capable class, priced at 2x Opus.
-    # (Mythos 5 shares Fable 5's pricing; Project-Glasswing access only.)
-    # Fable 5.1 (2026-09): cache read 0.025x — not derivable from input; 1h cache write $20.00.
+    # Anthropic API prices per million tokens, from
+    # https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-01).
+    # cache_write is the 5-minute-TTL write (1.25x input); 1-hour-TTL writes are
+    # billed at 2x input, see calc_cost. Cache reads are 0.1x input except where
+    # Anthropic set them lower: 0.025x on Fable/Mythos 5.1 and 5.2, 0.05x on
+    # Opus 5.5 and Sonnet 5.5. get_pricing picks the longest matching prefix, so
+    # "claude-opus-5-5-20261001" resolves to Opus 5.5, never to Opus 5.
+    "claude-fable-5-2":  {"input":  8.00, "output": 40.00, "cache_read": 0.20, "cache_write": 10.00},
+    "claude-mythos-5-2": {"input":  8.00, "output": 40.00, "cache_read": 0.20, "cache_write": 10.00},
     "claude-fable-5-1":  {"input": 10.00, "output": 50.00, "cache_read": 0.25, "cache_write": 12.50},
+    "claude-mythos-5-1": {"input": 10.00, "output": 50.00, "cache_read": 0.25, "cache_write": 12.50},
     "claude-fable-5":    {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
     "claude-mythos-5":   {"input": 10.00, "output": 50.00, "cache_read": 1.00, "cache_write": 12.50},
-    # Opus 5 family (2026-07-24). Opus 5.5 (2026-09): cache read 0.05x — not derivable; 1h cache write $8.00.
-    "claude-opus-5-5":   {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
-    "claude-opus-5":     {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-5-thinking": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
-    # Sonnet 5: the planned $3/$15 step-up (2026-09-01) was cancelled on 2026-08-10; $2/$10 is the permanent standard rate.
-    "claude-sonnet-5":   {"input": 2.00, "output": 10.00, "cache_read": 0.20, "cache_write": 2.50},
-    # Haiku 5.5 has two tiers; this is the prompts <= 100K tokens rate. Prompts
-    # above 100K cost 5x ($0.50 / $2.50 / $0.625 / $0.05), which needs per-turn
-    # prompt size and is not modelled, so long Haiku prompts are underestimated.
-    "claude-haiku-5-5":  {"input": 0.10, "output":  0.50, "cache_read": 0.01, "cache_write": 0.125},
-    "claude-opus-4-8":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-7":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-6":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-opus-4-5":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
-    "claude-sonnet-4-7": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-sonnet-4-5": {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75},
-    "claude-haiku-4-7":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
-    "claude-haiku-4-6":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
-    "claude-haiku-4-5":  {"input": 1.00, "output":  5.00, "cache_read": 0.10, "cache_write": 1.25},
+    "claude-opus-5-5":   {"input":  4.00, "output": 20.00, "cache_read": 0.20, "cache_write":  5.00},
+    "claude-opus-5":     {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-8":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-7":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-6":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-opus-4-5":   {"input":  5.00, "output": 25.00, "cache_read": 0.50, "cache_write":  6.25},
+    "claude-sonnet-5-5": {"input":  2.00, "output": 10.00, "cache_read": 0.10, "cache_write":  2.50},
+    # Sonnet 5's launch price became its standard price (the $3/$15 step-up was cancelled).
+    "claude-sonnet-5":   {"input":  2.00, "output": 10.00, "cache_read": 0.20, "cache_write":  2.50},
+    "claude-sonnet-4-7": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    "claude-sonnet-4-6": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    "claude-sonnet-4-5": {"input":  3.00, "output": 15.00, "cache_read": 0.30, "cache_write":  3.75},
+    # Haiku 5.5 costs 5x more for a request whose prompt is over 100K tokens.
+    # That needs each request's prompt size, which the aggregated rows here
+    # don't keep, so this is the up-to-100K price and long Haiku prompts are
+    # underestimated.
+    "claude-haiku-5-5":  {"input":  0.10, "output":  0.50, "cache_read": 0.01, "cache_write":  0.125},
+    "claude-haiku-4-7":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
+    "claude-haiku-4-6":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
+    "claude-haiku-4-5":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
 }
 
 def get_pricing(model):
@@ -53,9 +59,13 @@ def get_pricing(model):
         return None
     if model in PRICING:
         return PRICING[model]
-    for key in PRICING:
-        if model.startswith(key):
-            return PRICING[key]
+    # Longest key the id starts with, ending at a boundary: handles date-suffixed
+    # ids, keeps "claude-sonnet-5-5-..." off the shorter "claude-sonnet-5" key,
+    # and keeps "claude-fable-5-20260601" (Fable 5 + date) off "claude-fable-5-2".
+    prefixes = [key for key in PRICING
+                if model.startswith(key) and not model[len(key):len(key) + 1].isalnum()]
+    if prefixes:
+        return PRICING[max(prefixes, key=len)]
     # Substring fallback: match model family by keyword
     m = model.lower()
     if "fable" in m or "mythos" in m:

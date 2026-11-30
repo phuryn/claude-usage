@@ -73,6 +73,40 @@ class TestGetPricing(unittest.TestCase):
                         (p["input"], p["output"], p["cache_read"], p["cache_write"]),
                         (inp, out, read, write))
 
+    def test_fable_mythos_5_1_and_5_2_prices(self):
+        """Fable/Mythos 5.2 cost $8/$40 and 5.1 keeps $10/$50; both have a
+        0.025x cache read, not Fable 5's $1.00 (platform.claude.com pricing,
+        checked 2026-12-01)."""
+        expected = {
+            "claude-fable-5-2":  (8.00, 40.00, 0.20, 10.00),
+            "claude-mythos-5-2": (8.00, 40.00, 0.20, 10.00),
+            "claude-fable-5-1":  (10.00, 50.00, 0.25, 12.50),
+            "claude-mythos-5-1": (10.00, 50.00, 0.25, 12.50),
+        }
+        for model, prices in expected.items():
+            for name in (model, model + "-20261101"):
+                with self.subTest(name=name):
+                    p = get_pricing(name)
+                    self.assertEqual(
+                        (p["input"], p["output"], p["cache_read"], p["cache_write"]), prices)
+
+    def test_sonnet_5_and_opus_5_prices(self):
+        """#175: Sonnet 5 is $2/$10, not Sonnet 4.6's $3/$15. Opus 5 variants
+        such as a -thinking id resolve to Opus 5, not Opus 5.5."""
+        p = get_pricing("claude-sonnet-5")
+        self.assertEqual((p["input"], p["output"], p["cache_read"]), (2.00, 10.00, 0.20))
+        p = get_pricing("claude-opus-5-thinking")
+        self.assertEqual((p["input"], p["cache_read"]), (5.00, 0.50))
+
+    def test_prefix_match_stops_at_a_boundary(self):
+        """The longest key wins, but only where the key ends at a separator:
+        Fable 5 with a date suffix must not read as Fable 5.2, and Sonnet 5.5
+        with a date suffix must not read as Sonnet 5."""
+        self.assertEqual(get_pricing("claude-fable-5-20260601")["input"], 10.00)
+        self.assertEqual(get_pricing("claude-mythos-5-20260601")["cache_read"], 1.00)
+        self.assertEqual(get_pricing("claude-sonnet-5-5-20261001")["cache_read"], 0.10)
+        self.assertEqual(get_pricing("claude-sonnet-5-20260801")["cache_read"], 0.20)
+
     def test_opus_4_7_has_explicit_entry(self):
         """Regression guard for issue #61 — Opus 4.7 must be present."""
         p = get_pricing("claude-opus-4-7")

@@ -467,11 +467,15 @@ class TestPricingParity(unittest.TestCase):
         import re
         prices = {}
         for match in re.finditer(
-            r"'(claude-[^']+)':\s*\{\s*input:\s*([\d.]+),\s*output:\s*([\d.]+)",
+            r"'(claude-[^']+)':\s*\{\s*input:\s*([\d.]+),\s*output:\s*([\d.]+),"
+            r"\s*cache_write:\s*([\d.]+),\s*cache_read:\s*([\d.]+)",
             HTML_TEMPLATE
         ):
-            model, inp, out = match.group(1), float(match.group(2)), float(match.group(3))
-            prices[model] = {"input": inp, "output": out}
+            model = match.group(1)
+            prices[model] = {
+                "input": float(match.group(2)), "output": float(match.group(3)),
+                "cache_write": float(match.group(4)), "cache_read": float(match.group(5)),
+            }
         return prices
 
     def test_all_cli_models_in_dashboard(self):
@@ -492,6 +496,39 @@ class TestPricingParity(unittest.TestCase):
                 CLI_PRICING[model]["output"], js_prices[model]["output"],
                 msg=f"{model} output price mismatch"
             )
+            # Cache prices too: they are most of a Claude Code bill, and the
+            # 5.x models set cache reads that don't follow from the input price.
+            for field in ("cache_read", "cache_write"):
+                self.assertAlmostEqual(
+                    CLI_PRICING[model][field], js_prices[model][field],
+                    msg=f"{model} {field} price mismatch")
+
+    def test_no_dashboard_only_models(self):
+        from cli import PRICING as CLI_PRICING
+        self.assertEqual(set(self._extract_js_pricing()), set(CLI_PRICING))
+
+    def test_js_resolution_matches_python(self):
+        """getPricing (JS) and get_pricing (Python) resolve ids the same way:
+        exact, longest boundary prefix, then the family fallback. Runs the
+        dashboard's own functions in node; skipped where node isn't installed."""
+        import json, re, shutil, subprocess
+        from cli import get_pricing
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = HTML_TEMPLATE.index("const PRICING = {")
+        end = HTML_TEMPLATE.index("function calcCost(")
+        js = HTML_TEMPLATE[start:end]
+        ids = ["claude-fable-5-20260601", "claude-fable-5-2", "claude-fable-5-2-20261101",
+               "claude-mythos-5-1", "claude-opus-5-5-20261001", "claude-opus-5-thinking",
+               "claude-sonnet-5-5", "claude-sonnet-5-20260801", "claude-haiku-5-5-20261001",
+               "claude-haiku-4-5-20251001", "some-fable-variant", "claude-opus-9",
+               "claude-sonnet-x", "gemma-3", ""]
+        script = js + ";console.log(JSON.stringify(" + json.dumps(ids) + ".map(getPricing)));"
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        for model, js_p in zip(ids, json.loads(out)):
+            with self.subTest(model=model):
+                self.assertEqual(js_p, get_pricing(model))
 
 
 if __name__ == "__main__":
