@@ -5,3 +5,6 @@ out/
 # Generated at package time by scripts/copy-python.js — the .py snapshot
 # that ships in the .vsix. One source of truth (repo root) → reproducible.
 python/
+
+# Open VSX token for scripts/publish-ovsx.mjs (OPEN_VSX_API_KEY=...)
+.env

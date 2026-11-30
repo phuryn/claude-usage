@@ -99,7 +99,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "package": "npx @vscode/vsce package --no-dependencies",
-    "publish": "npx @vscode/vsce publish --no-dependencies"
+    "publish": "npx @vscode/vsce publish --no-dependencies",
+    "publish:ovsx": "node scripts/publish-ovsx.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
