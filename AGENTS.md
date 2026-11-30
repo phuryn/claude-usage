@@ -128,10 +128,10 @@ The release flow:
 
 So every release is both a tag *and* a GitHub Release with the installable `.vsix` downloadable from it. This mirrors the manual procedure in the sibling `grok-build-vscode` repo (`scripts/release.*`: tag + `gh release create` with the `.vsix` attached), adapted to this repo's CHANGELOG-driven, merge-to-`main` model — so it's automated rather than a local script.
 
-Publishing to the two marketplaces stays a separate, explicit step after the GitHub Release exists, and both publish the release's own `.vsix`, never a rebuild:
+Publishing to the two marketplaces stays a separate, explicit step after the GitHub Release exists: **`scripts/publish-extension.sh vX.Y.Z`** (run from a checkout at that version). It does both steps below, skips a store that already serves the version, and waits until the public VS Code gallery lists it. Both stores get the release's own `.vsix`, never a rebuild:
 
 - **VS Code Marketplace:** `gh workflow run marketplace-publish.yml --ref main -f release_tag=vX.Y.Z`. [`.github/workflows/marketplace-publish.yml`](.github/workflows/marketplace-publish.yml) uses Trusted Publishing (`vsce publish --oidc`), so no token exists anywhere. It depends on a Trusted Publishing policy on the `PawelHuryn` publisher naming owner `phuryn`, repo `claude-usage`, workflow `marketplace-publish.yml` and environment `marketplace`. The `marketplace` GitHub environment admits only `main` and `v*` tags. Renaming the file or the environment breaks publishing until the policy is edited to match.
-- **Open VSX:** `gh release download vX.Y.Z --pattern "claude-usage-phuryn-X.Y.Z.vsix"`, then from `vscode-extension/` run `npm run publish:ovsx -- --vsix <that file>`. [`scripts/publish-ovsx.mjs`](vscode-extension/scripts/publish-ovsx.mjs) reads the token from `OVSX_PAT` / `OPEN_VSX_API_KEY` or `vscode-extension/.env` (gitignored). The namespace (`PawelHuryn`) is shared with `grok-build-vscode`, whose `.env` holds the same key.
+- **Open VSX:** `gh release download vX.Y.Z --pattern "claude-usage-phuryn-X.Y.Z.vsix"`, then from `vscode-extension/` run `npm run publish:ovsx -- --vsix <that file>`. [`scripts/publish-ovsx.mjs`](vscode-extension/scripts/publish-ovsx.mjs) reads the token from `OVSX_PAT` / `OPEN_VSX_API_KEY` or `vscode-extension/.env` (gitignored), and falls back to reading the sibling `../grok-build-vscode/.env`: the namespace (`PawelHuryn`) is shared, so that file holds the same key.
 
 Both mirror the sibling repo's tools under this extension's own names, so neither repo's tooling overwrites the other's.
 

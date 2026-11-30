@@ -15,7 +15,8 @@
  * in this folder (what `npm run package` writes).
  *
  * The token comes from OVSX_PAT or OPEN_VSX_API_KEY in the environment, or from
- * OPEN_VSX_API_KEY in this folder's .env (gitignored). Without one, `ovsx` opens
+ * OPEN_VSX_API_KEY in this folder's .env (gitignored), or in the sibling
+ * grok-build-vscode checkout's .env (same namespace key). Without one, `ovsx` opens
  * an interactive prompt, which in a non-interactive shell fails with "User force
  * closed the prompt" — a message that says nothing about the real problem.
  */
@@ -43,9 +44,12 @@ if (!path.basename(vsix).includes(`-${version}.vsix`)) {
   process.exit(1);
 }
 
-/** .env is gitignored and holds the key under the same name as the sibling repo. */
-function tokenFromEnvFile() {
-  const envPath = path.join(root, ".env");
+/**
+ * OPEN_VSX_API_KEY from a gitignored .env: this folder's own first, then the
+ * sibling grok-build-vscode checkout's, which holds the key for the same
+ * PawelHuryn namespace. Read only, never copied.
+ */
+function tokenFromEnvFile(envPath) {
   if (!existsSync(envPath)) return "";
   for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
     const m = /^\s*OPEN_VSX_API_KEY\s*=\s*(.*)$/.exec(line);
@@ -54,9 +58,11 @@ function tokenFromEnvFile() {
   return "";
 }
 
-const token = process.env.OVSX_PAT || process.env.OPEN_VSX_API_KEY || tokenFromEnvFile();
+const token = process.env.OVSX_PAT || process.env.OPEN_VSX_API_KEY
+  || tokenFromEnvFile(path.join(root, ".env"))
+  || tokenFromEnvFile(path.resolve(root, "..", "..", "grok-build-vscode", ".env"));
 if (!token) {
-  console.error("No Open VSX token. Set OVSX_PAT or OPEN_VSX_API_KEY, or OPEN_VSX_API_KEY in vscode-extension/.env.");
+  console.error("No Open VSX token. Set OVSX_PAT or OPEN_VSX_API_KEY, or OPEN_VSX_API_KEY in vscode-extension/.env or ../grok-build-vscode/.env.");
   console.error("Tokens come from https://open-vsx.org/user-settings/tokens");
   process.exit(1);
 }
