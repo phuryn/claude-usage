@@ -239,6 +239,10 @@ def _backfill_agent_types(conn, jsonl_files):
     is the usual case for background dispatches. Runs once, gated by a flag in
     schema_meta (see scan()). Returns the number of agents named.
     """
+    # Fresh DB: the main scan reads attributionAgent itself, so don't read
+    # every transcript twice on the first run.
+    if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone() is None:
+        return 0
     named = {r["agent_id"] for r in conn.execute(
         "SELECT agent_id FROM agents WHERE agent_type IS NOT NULL AND agent_type != ''")}
 
