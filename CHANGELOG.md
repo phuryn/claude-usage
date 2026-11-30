@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.6 — 2026-11-30
+
+### Packaging
+
+- Replaced the extension icon (Marketplace tile, activity-bar icon, and the mark in the dashboard header and sidebar) with a new design that has no starburst, so it can't be mistaken for Anthropic's Claude Code extension. The Visual Studio Marketplace review asked for this change.
+
 ## v1.5.5 — 2026-07-10
 
 ### Dashboard
