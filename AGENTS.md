@@ -4,6 +4,11 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 > **Naming note.** This project *analyzes* Claude Code's local usage logs, so "Claude Code" below always refers to that product (the source of the JSONL data) — not to the agent reading this file. The agent working on the codebase is referred to as "the coding agent" or just "you".
 
+## How changes are made (maintainer's choices)
+
+- **Backlog work fixes only what is clearly wrong.** No new capabilities and no opinionated add-ons on top of a fix. A feature or a design change waits for the maintainer (Paweł, 2026-12-01: "Only errors. I don't need any new capabilities. Only what's clearly wrong without opinionated add-ons").
+- **Codex builds and reviews, as the installed product-engineering skills say**: `agent-teams:delegation` for the build brief, and `ai-shipping:independent-review` for the review loop and its Triage. Nothing in this repo overrides them, `.claude/commands/triage.md` included: where it describes its own build or review steps, the skills win (Paweł, 2026-12-01: "Changes and reviews should be made by Codex, according to those skills. Your repo shouldn't override that behavior").
+
 ## Project shape
 
 Three Python files, stdlib only, no `pip install` step. Python 3.8+.

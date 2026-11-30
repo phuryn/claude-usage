@@ -6,6 +6,8 @@ description: Weekly autonomous triage of claude-usage — merge no-brainers to D
 
 Designed to be run **headless** via Windows Task Scheduler (`claude -p "/triage"`) once a week. Operates in the local working copy on the `DEV` branch only. **Never pushes to `main`.**
 
+**Read [AGENTS.md](../../AGENTS.md) § How changes are made first; it wins over this file.** Only clearly wrong behaviour is fixed. Codex builds any change (a regression test included) through `agent-teams:delegation`, and the review is `ai-shipping:independent-review`, not the short Codex pass in step 6 (Paweł, 2026-12-01).
+
 ## Identity & tone
 
 - Sign every public-facing comment with `_— Claude Code & Codex collab_` on its own italicized line.
