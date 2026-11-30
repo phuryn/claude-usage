@@ -126,6 +126,34 @@ class TestGetDashboardData(unittest.TestCase):
         self.assertTrue(all(r["day"] == "2026-04-08" for r in rows))
 
 
+class TestSessionCache1h(unittest.TestCase):
+    """Sessions carry their 1-hour cache-write total, so the session, project
+    and branch costs price it like the daily rows do (#162)."""
+
+    def test_sessions_include_cache_creation_1h(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db_path = Path(tmp.name)
+        try:
+            conn = get_db(db_path)
+            init_db(conn)
+            upsert_sessions(conn, [{
+                "session_id": "s1", "project_name": "user/p",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "main", "model": "claude-opus-5-5",
+                "total_input_tokens": 1, "total_output_tokens": 1,
+                "total_cache_read": 0, "total_cache_creation": 1000,
+                "total_cache_creation_1h": 800, "turn_count": 1,
+            }])
+            conn.commit()
+            conn.close()
+            data = get_dashboard_data(db_path=db_path)
+            self.assertEqual(data["sessions_all"][0]["cache_creation_1h"], 800)
+        finally:
+            os.unlink(db_path)
+
+
 class TestEmptyStringModelNormalization(unittest.TestCase):
     """Regression: turns with model='' (empty string) must group as 'unknown'.
     COALESCE(model, 'unknown') alone returns '' because empty string isn't NULL;
@@ -502,6 +530,33 @@ class TestPricingParity(unittest.TestCase):
                 self.assertAlmostEqual(
                     CLI_PRICING[model][field], js_prices[model][field],
                     msg=f"{model} {field} price mismatch")
+
+    def test_js_row_cost_prices_1h_writes_like_python(self):
+        """rowCost (every dashboard cost goes through it) bills the 1-hour
+        share at 2x input, matching cli.calc_cost; a row without the field
+        bills everything at the 5-minute rate."""
+        import json, shutil, subprocess
+        from cli import calc_cost
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = HTML_TEMPLATE.index("const PRICING = {")
+        end = HTML_TEMPLATE.index("\n}\n", HTML_TEMPLATE.index("function rowCost(")) + 3
+        rows = [
+            {"model": "claude-opus-5-5", "input": 1000, "output": 2000, "cache_read": 3_000_000,
+             "cache_creation": 1_000_000, "cache_creation_1h": 600_000},
+            {"model": "claude-sonnet-4-6", "input": 10, "output": 20, "cache_read": 0,
+             "cache_creation": 1_000_000},
+        ]
+        script = (HTML_TEMPLATE[start:end]
+                  + ";console.log(JSON.stringify(" + json.dumps(rows) + ".map(rowCost)));")
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        for row, js_cost in zip(rows, json.loads(out)):
+            py_cost = calc_cost(row["model"], row["input"], row["output"], row["cache_read"],
+                                row["cache_creation"], row.get("cache_creation_1h", 0))
+            self.assertAlmostEqual(js_cost, py_cost, places=9)
+        # Opus 5.5: 600K at $8 + 400K at $5 + 3M reads at $0.20 + I/O.
+        self.assertAlmostEqual(json.loads(out)[0], 4.8 + 2.0 + 0.6 + 0.004 + 0.04, places=9)
 
     def test_no_dashboard_only_models(self):
         from cli import PRICING as CLI_PRICING

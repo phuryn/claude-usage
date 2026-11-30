@@ -59,6 +59,7 @@ def init_db(conn):
             total_output_tokens     INTEGER DEFAULT 0,
             total_cache_read        INTEGER DEFAULT 0,
             total_cache_creation    INTEGER DEFAULT 0,
+            total_cache_creation_1h INTEGER DEFAULT 0,
             model           TEXT,
             turn_count      INTEGER DEFAULT 0,
             topic           TEXT
@@ -116,7 +117,11 @@ def init_db(conn):
     # Subagent attribution columns (added in a later schema version)
     _ensure_column(conn, "turns", "is_subagent", "INTEGER DEFAULT 0")
     _ensure_column(conn, "turns", "agent_id", "TEXT")
+    # The 1-hour-TTL share of cache_creation_tokens, billed at 2x input instead
+    # of 1.25x. Rows scanned before it existed are filled once by
+    # _backfill_cache_1h (scan(), schema_meta 'cache_1h_backfill_done').
     _ensure_column(conn, "turns", "cache_creation_1h_tokens", "INTEGER DEFAULT 0")
+    _ensure_column(conn, "sessions", "total_cache_creation_1h", "INTEGER DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_subagent ON turns(is_subagent)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_agent_id ON turns(agent_id)")
     # Session topic (from custom-title / ai-title records; added in a later
@@ -221,6 +226,80 @@ def _backfill_topics(conn, jsonl_files):
             "AND (topic IS NULL OR topic = '')", (title, sid))
     conn.commit()
     return len(titles)
+
+
+def _recompute_session_totals(conn):
+    """Set every session's token totals to the sums of its turns."""
+    conn.execute("""
+        UPDATE sessions SET
+            total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            total_cache_creation_1h = COALESCE((SELECT SUM(cache_creation_1h_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
+            turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.session_id), 0)
+    """)
+
+
+def _cache_1h_tokens(usage):
+    """The 1-hour-TTL share of a response's cache writes (0 when not split)."""
+    breakdown = usage.get("cache_creation") if isinstance(usage, dict) else None
+    if not isinstance(breakdown, dict):
+        return 0
+    return breakdown.get("ephemeral_1h_input_tokens", 0) or 0
+
+
+def _backfill_cache_1h(conn, jsonl_files):
+    """One-time backfill of the 1-hour cache-write split for a DB scanned before
+    cache_creation_1h_tokens existed.
+
+    Same shape as _backfill_topics: an incremental scan skips files already in
+    processed_files, so their turns would keep 0 and every cache write would
+    stay priced at the 5-minute rate. Re-read the usage records of those files
+    and set only that column (clamped to the turn's cache writes), so no other
+    total can drift; the last record per message wins, as in parse_jsonl_file.
+    Transcripts already deleted from disk can't be re-read, so their turns keep
+    the old price. Runs once, gated by a flag in schema_meta (see scan()).
+    Returns the number of turns updated.
+    """
+    if conn.execute("SELECT 1 FROM turns LIMIT 1").fetchone() is None:
+        return 0
+    updated = 0
+    for filepath in jsonl_files:
+        found = {}  # message_id -> 1h tokens; all records of a message share a file
+        try:
+            with open(filepath, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    # Cheap prefilter: only responses that report the split.
+                    if "ephemeral_1h_input_tokens" not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, dict) or record.get("type") != "assistant":
+                        continue
+                    msg = record.get("message")
+                    if not isinstance(msg, dict) or not msg.get("id"):
+                        continue
+                    found[msg["id"]] = _cache_1h_tokens(msg.get("usage"))
+        except Exception as e:
+            print(f"  Warning: error reading {filepath}: {e}")
+            continue
+        rows = [(tokens, mid) for mid, tokens in found.items() if tokens > 0]
+        if rows:
+            # The two message_id terms repeat the unique index's WHERE so SQLite
+            # can use that partial index instead of scanning turns per row.
+            cur = conn.executemany("""
+                UPDATE turns SET cache_creation_1h_tokens = MIN(?, cache_creation_tokens)
+                WHERE message_id = ? AND message_id IS NOT NULL AND message_id != ''
+            """, rows)
+            if cur.rowcount and cur.rowcount > 0:
+                updated += cur.rowcount
+    if updated:
+        _recompute_session_totals(conn)
+    conn.commit()
+    return updated
 
 
 def project_name_from_cwd(cwd):
@@ -411,8 +490,7 @@ def parse_jsonl_file(filepath):
                     # Cache writes bill at 1.25x input for the 5-minute TTL and 2x
                     # for the 1-hour TTL. Older logs carry no breakdown, in which
                     # case the whole bucket stays on the 5-minute rate as before.
-                    _cc_breakdown = usage.get("cache_creation") or {}
-                    cache_creation_1h = _cc_breakdown.get("ephemeral_1h_input_tokens", 0) or 0
+                    cache_creation_1h = _cache_1h_tokens(usage)
                     if cache_creation_1h > cache_creation:
                         cache_creation_1h = cache_creation
 
@@ -468,6 +546,7 @@ def aggregate_sessions(session_metas, turns):
         "total_output_tokens": 0,
         "total_cache_read": 0,
         "total_cache_creation": 0,
+        "total_cache_creation_1h": 0,
         "turn_count": 0,
         "model": None,
     })
@@ -479,6 +558,7 @@ def aggregate_sessions(session_metas, turns):
         s["total_output_tokens"] += t["output_tokens"]
         s["total_cache_read"] += t["cache_read_tokens"]
         s["total_cache_creation"] += t["cache_creation_tokens"]
+        s["total_cache_creation_1h"] += t.get("cache_creation_1h_tokens", 0)
         s["turn_count"] += 1
         if t["model"]:
             session_model_counts[t["session_id"]][t["model"]] += 1
@@ -517,14 +597,15 @@ def upsert_sessions(conn, sessions):
                 INSERT INTO sessions
                     (session_id, project_name, first_timestamp, last_timestamp,
                      git_branch, total_input_tokens, total_output_tokens,
-                     total_cache_read, total_cache_creation, model, turn_count,
-                     topic)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     total_cache_read, total_cache_creation, total_cache_creation_1h,
+                     model, turn_count, topic)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 s["session_id"], s["project_name"], s["first_timestamp"],
                 s["last_timestamp"], s["git_branch"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
+                s.get("total_cache_creation_1h", 0),
                 s["model"], s["turn_count"], s.get("topic")
             ))
         else:
@@ -553,6 +634,7 @@ def upsert_sessions(conn, sessions):
                     total_output_tokens = total_output_tokens + ?,
                     total_cache_read = total_cache_read + ?,
                     total_cache_creation = total_cache_creation + ?,
+                    total_cache_creation_1h = total_cache_creation_1h + ?,
                     turn_count = turn_count + ?,
                     model = ?,
                     topic = ?
@@ -561,6 +643,7 @@ def upsert_sessions(conn, sessions):
                 s["last_timestamp"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
+                s.get("total_cache_creation_1h", 0),
                 s["turn_count"], model_to_set, topic_to_set,
                 s["session_id"]
             ))
@@ -641,6 +724,15 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         conn.commit()
         if verbose and filled:
             print(f"Backfilled topic for {filled} existing session(s).")
+
+    # One-time backfill of the 1-hour cache-write split for turns stored before
+    # the column existed (same gating as the topic backfill above).
+    if _meta_get(conn, "cache_1h_backfill_done") != "1":
+        filled = _backfill_cache_1h(conn, jsonl_files)
+        _meta_set(conn, "cache_1h_backfill_done", "1")
+        conn.commit()
+        if verbose and filled:
+            print(f"Backfilled the 1-hour cache-write split for {filled} existing turn(s).")
 
     new_files = 0
     updated_files = 0
@@ -771,8 +863,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                             # Cache writes bill at 1.25x input for the 5-minute TTL and 2x
                             # for the 1-hour TTL. Older logs carry no breakdown, in which
                             # case the whole bucket stays on the 5-minute rate as before.
-                            _cc_breakdown = usage.get("cache_creation") or {}
-                            cache_creation_1h = _cc_breakdown.get("ephemeral_1h_input_tokens", 0) or 0
+                            cache_creation_1h = _cache_1h_tokens(usage)
                             if cache_creation_1h > cache_creation:
                                 cache_creation_1h = cache_creation
 
@@ -839,17 +930,10 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         conn.commit()
 
     # Recompute session totals from actual turns in DB.
-    # This ensures correctness when INSERT OR IGNORE skips duplicate turns
-    # but upsert_sessions had already added their tokens additively.
+    # This ensures correctness when insert_turns skips or replaces a duplicate
+    # turn but upsert_sessions had already added its tokens additively.
     if new_files or updated_files:
-        conn.execute("""
-            UPDATE sessions SET
-                total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-                turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.session_id), 0)
-        """)
+        _recompute_session_totals(conn)
         conn.commit()
 
     if verbose:

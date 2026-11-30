@@ -10,7 +10,7 @@ from pathlib import Path
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
-    _backfill_topics, _meta_get, _meta_set,
+    _backfill_topics, _backfill_cache_1h, _meta_get, _meta_set,
 )
 
 
@@ -1002,6 +1002,172 @@ class TestTopicBackfill(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='keep'").fetchone()[0], "existing")
         self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='fill'").fetchone()[0], "filled")
         conn.close()
+
+
+def _make_split_record(message_id, cache_5m, cache_1h, output_tokens=50,
+                       session_id="sess-1", timestamp="2026-11-20T10:00:00Z",
+                       model="claude-opus-5-5"):
+    """An assistant record whose usage splits cache writes by TTL, as Claude
+    Code logs them (usage.cache_creation.ephemeral_5m/1h_input_tokens)."""
+    return json.dumps({
+        "type": "assistant",
+        "sessionId": session_id,
+        "timestamp": timestamp,
+        "cwd": "/home/user/project",
+        "message": {
+            "id": message_id,
+            "model": model,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": output_tokens,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": cache_5m + cache_1h,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": cache_5m,
+                    "ephemeral_1h_input_tokens": cache_1h,
+                },
+            },
+            "content": [],
+        },
+    })
+
+
+class TestCache1hSplit(unittest.TestCase):
+    """#162: the 1-hour share of cache writes is stored per turn and per
+    session, kept current when a streamed message is re-read (#169), and
+    backfilled once for turns stored before the column existed."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        self.projects_dir.mkdir(parents=True)
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        self.filepath = self.projects_dir / "sess-1.jsonl"
+
+    def _write(self, lines, mode="w"):
+        with open(self.filepath, mode) as f:
+            for line in lines:
+                f.write(line + "\n")
+        # Make sure an append is seen as a change even on coarse mtime clocks.
+        st = os.stat(self.filepath)
+        os.utime(self.filepath, (st.st_atime, st.st_mtime + 5))
+
+    def _scan(self):
+        return scan(projects_dir=self.projects_dir.parent.parent,
+                    db_path=self.db_path, verbose=False)
+
+    def _query(self, sql, *args):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(sql, args).fetchall()
+        conn.close()
+        return rows
+
+    def _session(self):
+        return self._query("SELECT * FROM sessions WHERE session_id = 'sess-1'")[0]
+
+    def test_scan_stores_split_on_turn_and_session(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_tokens"], 1000)
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 800)
+
+    def test_incremental_append_adds_to_session_split(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._write([_make_split_record("msg-2", cache_5m=0, cache_1h=300,
+                                        timestamp="2026-11-20T10:05:00Z")], mode="a")
+        result = self._scan()
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 1100)
+
+    def test_reread_of_streamed_message_updates_split(self):
+        # The first scan sees only a partial streaming record; the final record
+        # for the same message arrives later with more output and the split.
+        self._write([_make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1)])
+        self._scan()
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50)],
+                    mode="a")
+        self._scan()
+        turns = self._query("SELECT * FROM turns")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["output_tokens"], 50)
+        self.assertEqual(turns[0]["cache_creation_1h_tokens"], 800)
+        session = self._session()
+        self.assertEqual(session["total_output_tokens"], 50)
+        self.assertEqual(session["total_cache_creation_1h"], 800)
+
+    def _reset_for_backfill(self):
+        """Simulate a DB scanned before the split existed: the column reads 0
+        and the one-time marker is armed again."""
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.execute("UPDATE sessions SET total_cache_creation_1h = 0")
+        conn.execute("DELETE FROM schema_meta WHERE key = 'cache_1h_backfill_done'")
+        conn.commit()
+        conn.close()
+
+    def test_backfill_fills_split_from_already_processed_file(self):
+        self._write([
+            _make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1),
+            _make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50),
+            _make_split_record("msg-2", cache_5m=100, cache_1h=0,
+                               timestamp="2026-11-20T10:05:00Z"),
+        ])
+        self._scan()
+        before = self._session()
+        self._reset_for_backfill()
+
+        result = self._scan()  # file unchanged -> skipped, but the backfill runs
+        self.assertEqual(result["skipped"], 1)
+        # The last record of msg-1 wins, as in the main parse.
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        after = self._session()
+        self.assertEqual(after["total_cache_creation_1h"], 800)
+        # Nothing else moved.
+        for col in ("total_input_tokens", "total_output_tokens", "total_cache_read",
+                    "total_cache_creation", "turn_count"):
+            self.assertEqual(after[col], before[col], col)
+
+        conn = get_db(self.db_path)
+        self.assertEqual(_meta_get(conn, "cache_1h_backfill_done"), "1")
+        conn.close()
+
+    def test_backfill_runs_only_once(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._reset_for_backfill()
+        self._scan()
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.commit()
+        conn.close()
+        self._scan()  # marker set: no second backfill
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 0)
+
+    def test_backfill_clamps_to_cache_writes_and_skips_fresh_db(self):
+        conn = get_db(self.db_path)
+        init_db(conn)
+        # Fresh DB: nothing to backfill, and the files aren't even read.
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 0)
+        insert_turns(conn, [{
+            "session_id": "sess-1", "timestamp": "2026-11-20T10:00:00Z",
+            "model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 50,
+            "cache_read_tokens": 0, "cache_creation_tokens": 500,
+            "tool_name": None, "cwd": "/tmp", "message_id": "msg-1",
+        }])
+        conn.commit()
+        # A record claiming more 1-hour tokens than the stored turn's writes.
+        self._write([_make_split_record("msg-1", cache_5m=0, cache_1h=900)])
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 1)
+        value = conn.execute(
+            "SELECT cache_creation_1h_tokens FROM turns WHERE message_id = 'msg-1'").fetchone()[0]
+        conn.close()
+        self.assertEqual(value, 500)
 
 
 if __name__ == "__main__":
