@@ -746,7 +746,11 @@ const PRICING = {
   'claude-opus-5-5':   { input:  4.00, output: 20.00, cache_write:  5.00, cache_read: 0.20 },
   'claude-opus-5':     { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
   'claude-opus-5-thinking': { input: 5.00, output: 25.00, cache_write: 6.25, cache_read: 0.50 },
+  'claude-sonnet-5-5': { input:  2.00, output: 10.00, cache_write:  2.50, cache_read: 0.10 },
   'claude-sonnet-5':   { input:  2.00, output: 10.00, cache_write:  2.50, cache_read: 0.20 },
+  // Haiku 5.5: prompts <= 100K tokens rate. Prompts above 100K cost 5x; that
+  // needs per-turn prompt size and is not modelled (long prompts underestimated).
+  'claude-haiku-5-5':  { input:  0.10, output:  0.50, cache_write:  0.125, cache_read: 0.01 },
   'claude-opus-4-8':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
   'claude-opus-4-7':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
   'claude-opus-4-6':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },

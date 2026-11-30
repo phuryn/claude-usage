@@ -29,8 +29,13 @@ PRICING = {
     "claude-opus-5-5":   {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
     "claude-opus-5":     {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
     "claude-opus-5-thinking": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
     # Sonnet 5: the planned $3/$15 step-up (2026-09-01) was cancelled on 2026-08-10; $2/$10 is the permanent standard rate.
     "claude-sonnet-5":   {"input": 2.00, "output": 10.00, "cache_read": 0.20, "cache_write": 2.50},
+    # Haiku 5.5 has two tiers; this is the prompts <= 100K tokens rate. Prompts
+    # above 100K cost 5x ($0.50 / $2.50 / $0.625 / $0.05), which needs per-turn
+    # prompt size and is not modelled, so long Haiku prompts are underestimated.
+    "claude-haiku-5-5":  {"input": 0.10, "output":  0.50, "cache_read": 0.01, "cache_write": 0.125},
     "claude-opus-4-8":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
     "claude-opus-4-7":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
     "claude-opus-4-6":   {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
