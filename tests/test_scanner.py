@@ -1240,5 +1240,53 @@ class TestCache1hSplit(unittest.TestCase):
         self.assertEqual(value, 500)
 
 
+class TestRepairUnknownProjects(unittest.TestCase):
+    """Sessions an older build stored as project 'unknown' are renamed from
+    their turns' cwd on the next scan, with no file re-read."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        conn = get_db(self.db_path)
+        init_db(conn)
+        for sid in ("s-fixable", "s-no-cwd", "s-named"):
+            upsert_sessions(conn, [{
+                "session_id": sid,
+                "project_name": "user/kept" if sid == "s-named" else "unknown",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "", "model": "claude-opus-5-5",
+                "total_input_tokens": 0, "total_output_tokens": 0,
+                "total_cache_read": 0, "total_cache_creation": 0, "turn_count": 0,
+            }])
+        insert_turns(conn, [
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:30:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/later", "message_id": "m2"},
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/first", "message_id": "m1"},
+            {"session_id": "s-no-cwd", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "", "message_id": "m3"},
+        ])
+        conn.commit()
+        conn.close()
+
+    def test_scan_renames_unknown_sessions_from_earliest_turn_cwd(self):
+        empty = Path(self.tmpdir) / "projects"
+        empty.mkdir()
+        scan(projects_dir=empty, db_path=self.db_path, verbose=False)
+        conn = sqlite3.connect(self.db_path)
+        names = dict(conn.execute("SELECT session_id, project_name FROM sessions"))
+        conn.close()
+        self.assertEqual(names["s-fixable"], "user/first")
+        self.assertEqual(names["s-no-cwd"], "unknown")   # nothing to go on
+        self.assertEqual(names["s-named"], "user/kept")  # never touched
+
+
 if __name__ == "__main__":
     unittest.main()

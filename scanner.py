@@ -289,6 +289,30 @@ def _recompute_session_totals(conn):
     """)
 
 
+def _repair_unknown_projects(conn):
+    """Name sessions still filed under project 'unknown' from their turns' cwd.
+
+    Follow-up to the parse fix for sessions whose first record carries no cwd
+    (a title record): that fix only helps sessions scanned from now on, while
+    sessions stored by an older build keep 'unknown' unless their transcript
+    grows. Turns store cwd, so the earliest one with a cwd names the session
+    without re-reading any file. Cheap enough to run every scan: it touches
+    only sessions still named 'unknown'. Returns the number renamed.
+    """
+    rows = conn.execute("""
+        SELECT s.session_id,
+               (SELECT t.cwd FROM turns t
+                 WHERE t.session_id = s.session_id AND t.cwd IS NOT NULL AND t.cwd != ''
+                 ORDER BY t.timestamp LIMIT 1) AS cwd
+        FROM sessions s
+        WHERE s.project_name = 'unknown' OR s.project_name IS NULL OR s.project_name = ''
+    """).fetchall()
+    fixed = [(project_name_from_cwd(r["cwd"]), r["session_id"]) for r in rows if r["cwd"]]
+    if fixed:
+        conn.executemany("UPDATE sessions SET project_name = ? WHERE session_id = ?", fixed)
+    return len(fixed)
+
+
 def _cache_1h_tokens(usage):
     """The 1-hour-TTL share of a response's cache writes (0 when not split)."""
     breakdown = usage.get("cache_creation") if isinstance(usage, dict) else None
@@ -1059,6 +1083,9 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
     # turn but upsert_sessions had already added its tokens additively.
     if new_files or updated_files:
         _recompute_session_totals(conn)
+        conn.commit()
+
+    if _repair_unknown_projects(conn):
         conn.commit()
 
     if verbose:
