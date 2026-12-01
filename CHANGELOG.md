@@ -11,6 +11,7 @@
 
 - Added a Tool filter and tool labels to the session, project, and branch tables when Codex usage is present.
 - Added OpenAI API cost estimates with separate short- and long-context pricing and included Codex usage in the cache hit-rate chart.
+- Included older Codex models with published prices in the CLI and dashboard cost estimates.
 - Marked Anthropic's peak hours as applying to Claude Code only, with each tool's share in the peak-hour tooltip.
 - Fixed the cache hit-rate axis showing fractional labels such as 52.75% when daily rates vary widely.
 

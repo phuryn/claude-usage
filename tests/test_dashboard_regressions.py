@@ -80,7 +80,9 @@ const document = {
                 response("other-day", usage(1_000_000, 0, 0, 0), yesterday),
                 response("short", usage(272_000, 170_000, 2000, 10_000), today),
                 response("long", usage(272_001, 170_001, 2000, 10_000), today),
-                context("gpt-5.2-codex", "unpriced"),
+                context("gpt-5.2-codex", "legacy"),
+                response("legacy", usage(300_000, 100_000, 0, 50_000), today, turn_id="legacy"),
+                context("gpt-synthetic-unpriced", "unpriced"),
                 response("other-model", usage(200, 200, 0, 0), today, turn_id="unpriced"),
             ])
             with mock.patch.object(scanner, "DEFAULT_PROJECTS_DIRS", [projects]), \
@@ -104,8 +106,9 @@ for (const [tool, models] of [
   ['claude', rawData.all_models],
   ['codex', rawData.all_models],
   ['codex', ['gpt-6.2-sol']],
-  ['codex', ['gpt-5.2-codex']],
+  ['codex', ['gpt-synthetic-unpriced']],
   ['codex', ['claude-opus-4-7']],
+  ['codex', ['gpt-5.2-codex']],
 ]) {
   selectedModels = new Set(models);
   setTool(tool);
@@ -123,12 +126,13 @@ for (const [tool, models] of [
 console.log(JSON.stringify(outcomes));
 """)
         expectations = [
-            (5.9160002, 4, ["Claude Code", "Codex"], "22.0%", "0.3%"),
+            (6.9835002, 5, ["Claude Code", "Codex"], "23.9%", "0.2%"),
             (5.0, 1, ["Claude Code"], "0.0%", "0.0%"),
-            (0.9160002, 3, ["Codex"], "62.5%", "1.6%"),
+            (1.9835002, 4, ["Codex"], "52.1%", "0.8%"),
             (0.9160002, 2, ["Codex"], "62.5%", "1.6%"),
             (0, 1, ["Codex"], "100.0%", "—"),
             (0, 0, [], "—", "—"),
+            (1.0675, 1, ["Codex"], "33.3%", "0.0%"),
         ]
         self.assertEqual(len(actual), len(expectations))
         for i, (result, (cost, turns, tools, hit, share)) in enumerate(zip(actual, expectations)):

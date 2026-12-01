@@ -240,6 +240,7 @@ def get_dashboard_data(db_path=DB_PATH):
     """).fetchall()
 
     top_dispatches = [{
+        "source":         "claude",
         "agent_id":       r["agent_id"],
         "agent_type":     r["agent_type"],
         "model":          r["model"],
@@ -860,7 +861,9 @@ const PRICING = {
 
 // OpenAI Standard API prices per million tokens, short then long, from
 // https://developers.openai.com/api/docs/pricing (checked 2026-12-01).
-// GPT-5.3-Codex: https://developers.openai.com/api/docs/models/gpt-5.3-codex
+// Historical presets also use https://developers.openai.com/api/docs/models/
+// model pages. Daybreak Blue and Red use their documented default snapshots,
+// gpt-5.6-sol and gpt-5.6-cyber, respectively.
 // Reasoning is included in output. Writes use 30-minute pricing because rollouts
 // omit TTL (no writes observed in the sampled responses). Long rates apply to
 // the whole request above 272,000 input tokens, including cache.
@@ -897,6 +900,13 @@ const OPENAI_PRICING = {
     { input: 4, cache_read: 0.4, output: 20, cache_write: 5, cache_write_12h: 10 },
     { input: 8, cache_read: 0.8, output: 30, cache_write: 10, cache_write_12h: 20 },
   ],
+  'gpt-daybreak-blue-latest': [
+    { input: 4, cache_read: 0.4, output: 20, cache_write: 5, cache_write_12h: 10 },
+    { input: 8, cache_read: 0.8, output: 30, cache_write: 10, cache_write_12h: 20 },
+  ],
+  'gpt-daybreak-red-latest': [
+    { input: 12.5, cache_read: 1.25, output: 75, cache_write: 15.625, cache_write_12h: 31.25 },
+  ],
   'gpt-5.6-terra': [
     { input: 2, cache_read: 0.2, output: 12, cache_write: 2.5, cache_write_12h: 5 },
     { input: 4, cache_read: 0.4, output: 18, cache_write: 5, cache_write_12h: 10 },
@@ -916,11 +926,20 @@ const OPENAI_PRICING = {
   'gpt-5.4-mini': [{ input: 0.75, cache_read: 0.075, output: 4.5, cache_write: 0 }],
   'gpt-5.4-nano': [{ input: 0.2, cache_read: 0.02, output: 1.25, cache_write: 0 }],
   'gpt-5.3-codex': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
+  'gpt-5.2-codex': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
   'gpt-5.2': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
+  'gpt-5.1-codex': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5.1-codex-max': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5.1-codex-mini': [{ input: 0.25, cache_read: 0.025, output: 2, cache_write: 0 }],
   'gpt-5.1': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5-codex': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
   'gpt-5': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
   'gpt-5-mini': [{ input: 0.25, cache_read: 0.025, output: 2, cache_write: 0 }],
   'gpt-5-nano': [{ input: 0.05, cache_read: 0.005, output: 0.4, cache_write: 0 }],
+  'gpt-4.1': [{ input: 2, cache_read: 0.5, output: 8, cache_write: 0 }],
+  'codex-mini-latest': [{ input: 1.5, cache_read: 0.375, output: 6, cache_write: 0 }],
+  'o3': [{ input: 2, cache_read: 0.5, output: 8, cache_write: 0 }],
+  'o4-mini': [{ input: 1.1, cache_read: 0.275, output: 4.4, cache_write: 0 }],
 };
 
 function isBillable(model, source) {
@@ -929,12 +948,12 @@ function isBillable(model, source) {
 
 function getPricing(model, longContext = false, source) {
   if (!model) return null;
-  if (source === 'codex' || /(^|[/.:_-])gpt/i.test(model)) {
-    if (source === 'claude') return null;
+  if (source !== 'claude') {
     const base = model.replace(/-[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4})$/, '');
     const prices = OPENAI_PRICING[model] ?? OPENAI_PRICING[base];
-    return Array.isArray(prices) ? (longContext && prices[1] ? prices[1] : prices[0]) : null;
+    if (Array.isArray(prices)) return longContext && prices[1] ? prices[1] : prices[0];
   }
+  if (source === 'codex' || /(^|[/.:_-])gpt/i.test(model)) return null;
   if (Object.prototype.hasOwnProperty.call(PRICING, model)) return PRICING[model];
   // Longest key the id starts with, ending at a boundary: handles date-suffixed
   // ids, keeps 'claude-sonnet-5-5-...' off the shorter 'claude-sonnet-5' key,
@@ -962,8 +981,8 @@ const CACHE_WRITE_1H_MULTIPLIER = 2.0;
 function calcCost(model, inp, out, cacheRead, cacheCreation, cacheCreation1h = 0, longContext = false, source) {
   const p = getPricing(model, longContext, source);
   if (!p) return 0;
-  const cc1h = source === 'codex' || model.toLowerCase().startsWith('gpt')
-    ? 0 : Math.max(0, Math.min(cacheCreation1h, cacheCreation));
+  let cc1h = Math.max(0, Math.min(cacheCreation1h, cacheCreation));
+  if (cc1h && (source === 'codex' || (source == null && getPricing(model, false, 'codex')))) cc1h = 0;
   const shortWrites = cacheCreation - cc1h;
   return (
     inp       * p.input       / 1e6 +
@@ -1937,7 +1956,7 @@ function renderTopDispatches(rows) {
   body.innerHTML = shown.map(d => {
     const tokensTotal = d.input + d.output + d.cache_read + d.cache_creation;
     const cost = rowCost(d);
-    const costCell = isBillable(d.model)
+    const costCell = isBillable(d.model, d.source)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     const col = colorForAgentType(d.agent_type);

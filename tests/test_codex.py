@@ -184,14 +184,17 @@ class TestCodexScan(unittest.TestCase):
             meta(timestamp=now), context(),
             response("short", usage(272_000, 170_000, 2000, 10_000), now),
             response("long", usage(272_001, 170_001, 2000, 10_000), now),
-            context("gpt-5.2-codex", "unpriced"),
+            context("gpt-5.2-codex", "legacy"),
+            response("legacy", usage(300_000, 100_000, 0, 50_000), now, turn_id="legacy"),
+            context("gpt-synthetic-unpriced", "unpriced"),
             response("unpriced", usage(200, 0, 0, 1), now, turn_id="unpriced"),
         ])
         self.scan()
         with closing(scanner.get_db(self.db)) as conn:
             by_model, by_day = cli.usage_breakdown(conn)
             self.assertAlmostEqual(dict(by_model)[("gpt-6.2-sol", "codex")]["cost"], 0.9160002)
-            self.assertAlmostEqual(sum(r["cost"] for r in by_day.values()), 2.9160002)
+            self.assertAlmostEqual(dict(by_model)[("gpt-5.2-codex", "codex")]["cost"], 1.0675)
+            self.assertAlmostEqual(sum(r["cost"] for r in by_day.values()), 3.9835002)
         for command in ("today", "week", "stats"):
             with self.subTest(command=command):
                 result = subprocess.run(
@@ -201,8 +204,9 @@ class TestCodexScan(unittest.TestCase):
                     capture_output=True, encoding="utf-8", check=True, timeout=15)
                 self.assertRegex(result.stdout, r"gpt-6\.2-sol[^\n]*turns=2[^\n]*\$0\.9160")
                 self.assertRegex(result.stdout, r"claude-sonnet-5[^\n]*\$2\.0000")
-                self.assertRegex(result.stdout, r"gpt-5\.2-codex[^\n]*cost=n/a")
-                self.assertIn("$2.9160", result.stdout)
+                self.assertRegex(result.stdout, r"gpt-5\.2-codex[^\n]*cost=\$1\.0675")
+                self.assertRegex(result.stdout, r"gpt-synthetic-unpriced[^\n]*cost=n/a")
+                self.assertIn("$3.9835", result.stdout)
 
     def test_migrate_v160_schema_and_keep_existing_usage_and_cursor(self):
         # Tables and indexes from the v1.6.0 scanner, before source scoping.

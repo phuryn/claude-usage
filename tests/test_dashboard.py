@@ -703,22 +703,56 @@ class TestPricingParity(unittest.TestCase):
         start = HTML_TEMPLATE.index("const PRICING = {")
         end = HTML_TEMPLATE.index("function calcCost(")
         unknown = ["gpt-6.2-luna", "gpt-6.2-terra", "gpt-6.1-astra", "gpt-6.1-luna",
-                   "gpt-5.2-codex", "gpt-5.1-codex-2025-11-13", "gpt-5.4-pro",
+                   "gpt-synthetic-unpriced", "gpt-5-codex-mini", "gpt-5.3-codex-spark", "gpt-5.4-pro",
                    "gpt-6.2-sol-preview", "gpt-opus-sonnet", "claude-opus-5"]
-        ids = [*OPENAI_PRICING, "gpt-6.2-sol-2026-11-01", "gpt-5.4-mini-20261101",
-               "gpt-5.3-codex-2026-01-01", *unknown]
+        snapshots = ["gpt-6.2-sol-2026-11-01", "gpt-5.4-mini-20261101", "gpt-5.3-codex-2026-01-01",
+                     "gpt-5.1-codex-2025-11-13", "o4-mini-2025-04-16", "o3-2025-04-16"]
+        ids = [*OPENAI_PRICING, *snapshots, *unknown]
         script = (HTML_TEMPLATE[start:end] + "\nconst ids = " + json.dumps(ids) +
                   ";console.log(JSON.stringify({ table: OPENAI_PRICING, prices: ids.map("
                   "model => [getPricing(model, false, 'codex'), getPricing(model, true, 'codex')]), "
-                  "withoutSource: ['gpt-opus-sonnet', 'openai/gpt-opus-sonnet'].map(model => getPricing(model)) }));")
+                  "withoutSource: ids.map(model => getPricing(model)), "
+                  "nonClaude: ['gpt-opus-sonnet', 'openai/gpt-opus-sonnet'].map(model => getPricing(model)) }));")
         actual = json.loads(subprocess.run([node, "-e", script], capture_output=True,
                                           text=True, check=True).stdout)
         self.assertEqual(actual["table"], {model: list(tiers) for model, tiers in OPENAI_PRICING.items()})
         self.assertEqual(actual["prices"], [[get_pricing(model, long, "codex") for long in (False, True)]
                                            for model in ids])
         self.assertEqual(actual["prices"][-len(unknown):], [[None, None]] * len(unknown))
-        self.assertEqual(actual["withoutSource"], [None, None])
+        self.assertEqual(actual["withoutSource"], [get_pricing(model) for model in ids])
+        self.assertEqual(actual["nonClaude"], [None, None])
         self.assertIsNone(get_pricing("openai/gpt-opus-sonnet"))
+
+    def test_published_legacy_codex_rates(self):
+        from cli import get_pricing
+
+        # Standard USD per million, in input / cache read / output order.
+        single_tier = {
+            "gpt-5.2-codex": (1.75, 0.175, 14),
+            "gpt-5.1-codex": (1.25, 0.125, 10),
+            "gpt-5.1-codex-max": (1.25, 0.125, 10),
+            "gpt-5.1-codex-mini": (0.25, 0.025, 2),
+            "gpt-5-codex": (1.25, 0.125, 10),
+            "gpt-4.1": (2, 0.5, 8),
+            "codex-mini-latest": (1.5, 0.375, 6),
+            "o3": (2, 0.5, 8),
+            "o4-mini": (1.1, 0.275, 4.4),
+        }
+        for model, (inp, read, out) in single_tier.items():
+            with self.subTest(model=model):
+                price = {"input": inp, "cache_read": read, "output": out, "cache_write": 0}
+                self.assertEqual(get_pricing(model, source="codex"), price)
+                self.assertEqual(get_pricing(model, long_context=True, source="codex"), price)
+                self.assertEqual(get_pricing(model), price)
+                self.assertIsNone(get_pricing(model, source="claude"))
+
+        blue, red = "gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"
+        self.assertEqual(get_pricing(blue), get_pricing("gpt-5.6-sol"))
+        self.assertEqual(get_pricing(blue, long_context=True), get_pricing("gpt-5.6-sol", long_context=True))
+        red_price = {"input": 12.5, "cache_read": 1.25, "output": 75,
+                     "cache_write": 15.625, "cache_write_12h": 31.25}
+        self.assertEqual(get_pricing(red), red_price)
+        self.assertEqual(get_pricing(red, long_context=True), red_price)
 
 
 class TestSessionByModelBreakdown(unittest.TestCase):
