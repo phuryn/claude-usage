@@ -2,7 +2,7 @@
   "name": "claude-usage-phuryn",
   "displayName": "Claude Code Usage by Paweł Huryn",
   "description": "See Claude Code and Codex token counts, estimated costs, sessions, and projects inside VS Code. Usage data stays on your machine.",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "publisher": "PawelHuryn",
   "author": {
     "name": "Paweł Huryn",
@@ -28,7 +28,9 @@
     "tokens",
     "cost",
     "dashboard",
-    "anthropic"
+    "anthropic",
+    "codex",
+    "openai"
   ],
   "icon": "resources/icon.png",
   "main": "./out/extension.js",

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.1 — 2026-12-01
+
+### Project / docs
+
+- Replaced the README and Marketplace screenshots with the v1.7.0 dashboard, showing Claude Code and Codex usage together.
+- Described the Tool filter in the extension's README and added `codex` and `openai` to its Marketplace keywords.
+
 ## v1.7.0 — 2026-12-01
 
 ### Scanner

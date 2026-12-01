@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![claude-code](https://img.shields.io/badge/claude--code-black?style=flat-square)](https://claude.ai/code)
+[![codex](https://img.shields.io/badge/codex-black?style=flat-square)](https://github.com/openai/codex)
 [![Companion: burnstop](https://img.shields.io/badge/companion-burnstop-blue?style=flat-square)](https://github.com/phuryn/burnstop)
 
 **Pro and Max subscribers get a progress bar. This gives you the full picture.**
@@ -10,7 +11,7 @@ claude-usage reads local usage logs from Claude Code and OpenAI Codex. See token
 
 Usage data stays on the machine running the dashboard. The VS Code extension has an anonymous sidebar-opening event with an opt-out. [Privacy and network requests](docs/privacy.md).
 
-![Claude Usage Dashboard](docs/screenshot.png)
+![Dashboard: Claude Code and Codex usage for the last 30 days](docs/screenshot.png)
 
 Available as a **web app** (`python cli.py dashboard`) and as a [**VS Code extension**](https://marketplace.visualstudio.com/items?itemName=PawelHuryn.claude-usage-phuryn).
 
@@ -187,8 +188,8 @@ If you'd rather see the dashboard inside your editor, the same UI is available a
 
 [**See in Open VSX Registry →**](https://open-vsx.org/extension/PawelHuryn/claude-usage-phuryn)
 
-![VS Code extension — daily usage](docs/usage1.png)
-![VS Code extension — hourly + projects](docs/usage2.png)
+![Hourly distribution, models and top projects](docs/usage1.png)
+![Cost by project, with the tool for each row](docs/usage2.png)
 
 The Python sources are bundled inside the `.vsix`, so the only end-user requirement is **Python 3.8+ on your `PATH`**. After install, click the gauge icon in the activity bar — the server spawns automatically and the dashboard renders in the sidebar.
 

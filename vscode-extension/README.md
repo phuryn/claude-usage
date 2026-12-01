@@ -4,7 +4,7 @@
 
 **See Claude Code and Codex tokens, estimated costs, sessions, and projects inside VS Code.**
 
-![Daily usage view](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage1.png)
+![Hourly distribution, models and top projects](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage1.png)
 
 The extension reads local Claude Code transcripts and Codex rollouts and embeds the Python dashboard in the VS Code sidebar. Your usage data stays on your machine. The extension sends an anonymous event when you open the sidebar, subject to your telemetry settings. [Privacy details](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
 
@@ -14,11 +14,12 @@ Captures usage from the Claude Code CLI, the official Claude Code VS Code extens
 
 ## What it shows
 
-- **Daily token usage** and **average hourly distribution** charts (with peak-hour shading)
+- **Claude Code and Codex side by side**: a Tool filter shows either tool or both, and the session, project and branch tables name the tool on each row
+- **Daily token usage** and **average hourly distribution** charts, with Anthropic's peak hours shaded for Claude Code
 - **Daily cache hit rate** and the share of estimated cost spent on cache writes
 - **Cost by model, project, and project + branch** tables, plus **Recent Sessions** — sortable, paged, and CSV-exportable
 - **Subagent attribution** — a Subagent Tokens by Type chart and a Top Subagent Dispatches table that break dispatched Task/Agent usage out from your main sessions
-- **Model multi-select** and a **date-range** dropdown to scope everything at once
+- **Model multi-select**, a **Tool** filter and a **date-range** dropdown to scope everything at once
 - A sticky **section nav** for jumping between sections, and **collapsible** chart/table cards that remember what you've folded away across reloads
 
 Estimates use Anthropic and OpenAI standard API prices. Claude Pro/Max and ChatGPT subscription charges follow your plan.
@@ -77,9 +78,9 @@ That's the only dependency. The Python sources (`cli.py`, `scanner.py`, `dashboa
 
 1. Click the **gauge icon** in the activity bar (left sidebar of VS Code).
 2. The extension starts the dashboard server on a free local port and embeds it in a sidebar webview.
-3. Filter by model, range, or project — same UI as the standalone web dashboard.
+3. Filter by model, tool or date range — same UI as the standalone web dashboard.
 
-![Hourly + project breakdown](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage2.png)
+![Cost by project, with the tool for each row](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage2.png)
 
 ### Commands
 
