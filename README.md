@@ -138,7 +138,7 @@ Claude Code writes one JSONL file per session to `~/.claude/projects/`. Each lin
 
 `dashboard.py` serves a single-page dashboard at `http://127.0.0.1:8080` by default, with Chart.js loaded from a CDN and checked by the browser for integrity. While the selected range includes today, the dashboard incrementally scans for new usage and refreshes the view every 30 seconds. Model and date filters have bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
-The CLI and dashboard group usage by local calendar day in the time zone where claude-usage runs. Dashboard ranges such as Today use the browser's calendar, so the two time zones should match. With Docker, a browser on another device, or VS Code Remote, the displayed range can differ from the server's day boundaries.
+The CLI and dashboard group usage by local calendar day in the time zone where claude-usage runs. The hourly chart's Local mode also uses the server's clock. Dashboard ranges such as Today use the browser's calendar, so the two time zones should match. With Docker, a browser on another device, or VS Code Remote, the displayed range can differ from the server's day boundaries.
 
 ---
 

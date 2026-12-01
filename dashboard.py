@@ -65,7 +65,7 @@ def get_dashboard_data(db_path=DB_PATH):
     # Keep both hours so the toggle respects each timestamp's offset.
     hourly_rows = conn.execute(f"""
         SELECT
-            COALESCE({local_timestamp_sql("timestamp", "%Y-%m-%dT%H")}, '') as local_bucket,
+            {local_timestamp_sql("timestamp", "%Y-%m-%dT%H")} as local_bucket,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
             SUM(output_tokens)                        as output,
@@ -73,13 +73,14 @@ def get_dashboard_data(db_path=DB_PATH):
         FROM turns
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
         GROUP BY local_bucket, hour, COALESCE(NULLIF(model, ''), 'unknown')
+        HAVING local_bucket IS NOT NULL AND hour BETWEEN 0 AND 23
         ORDER BY local_bucket, hour, model
     """).fetchall()
 
     hourly_by_model = [{
         "day":    r["local_bucket"][:10],
-        "hour":   r["hour"] or 0,
-        "local_hour": int(r["local_bucket"][11:]) if r["local_bucket"] else r["hour"] or 0,
+        "hour":   r["hour"],
+        "local_hour": int(r["local_bucket"][11:]),
         "model":  r["model"],
         "output": r["output"] or 0,
         "turns":  r["turns"] or 0,
@@ -742,12 +743,7 @@ function formatHourLabel(h) {
 }
 
 function tzDisplayName(tzMode) {
-  if (tzMode === 'utc') return 'UTC';
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-  } catch(e) {
-    return 'Local';
-  }
+  return tzMode === 'utc' ? 'UTC' : 'Server local';
 }
 
 // ── Pricing (Anthropic API, December 2026) ─────────────────────────────────

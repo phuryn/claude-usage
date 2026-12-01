@@ -128,6 +128,12 @@ console.log(JSON.stringify({ local: counts('local'), utc: counts('utc') }));
 """)
         self.assertEqual(actual, {"local": [[0, 1], [1, 2]], "utc": [[7, 1], [8, 1], [9, 1]]})
 
+    def test_hourly_local_label_names_the_clock_used_for_buckets(self):
+        labels = self.run_script(r"""
+console.log(JSON.stringify([tzDisplayName('local'), tzDisplayName('utc')]));
+""")
+        self.assertEqual(labels, ["Server local", "UTC"])
+
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""
 const events = [];

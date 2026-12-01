@@ -170,6 +170,15 @@ with patch.object(cli, 'date', wraps=date) as clock:
         self.assertIn("Total turns:      4", output)
         self.assertIn("Input:   400", output)
 
+    def test_malformed_hour_preserves_totals_without_an_hourly_bar(self):
+        self.add_turn("2026-11-30T99:30:00.123Z", 100, "undated")
+        self.add_turn("2026-11-30T23:30:00.123Z", 200, "valid")
+        data = self.dashboard(CENTRAL_EUROPE)
+        self.assertEqual([(r["day"], r["input"]) for r in data["daily_by_model"]],
+                         [("", 100), ("2026-12-01", 200)])
+        self.assertEqual([(r["day"], r["local_hour"]) for r in data["hourly_by_model"]],
+                         [("2026-12-01", 0)])
+
     def test_submillisecond_timestamp_does_not_round_into_the_next_day(self):
         self.add_turn("2026-11-30T22:59:59.999999Z", 100, "before")
         self.add_turn("2026-11-30T23:00:00.000000Z", 200, "after")

@@ -374,7 +374,7 @@ def cmd_stats():
         WHERE COALESCE(is_subagent, 0) = 1
     """).fetchone()
 
-    # Daily average (last 30 days)
+    # Daily average using the dashboard's Last 30 Days lower bound.
     start = date.today() - timedelta(days=30)
     daily_avg = conn.execute(f"""
         SELECT
