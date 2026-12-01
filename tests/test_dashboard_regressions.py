@@ -116,7 +116,7 @@ console.log(JSON.stringify(results));
 
     def test_hourly_toggle_uses_the_stored_hour_for_each_mode(self):
         actual = self.run_script(r"""
-localOffsetHours = () => -8;
+rawData = { server_utc_offset_minutes: -480 };
 const rows = [
   { day: "2026-11-01", hour: 7, local_hour: 0, turns: 1 },
   { day: "2026-11-01", hour: 8, local_hour: 1, turns: 1 },
@@ -134,6 +134,59 @@ console.log(JSON.stringify([tzDisplayName('local'), tzDisplayName('utc')]));
 """)
         self.assertEqual(labels, ["Server local", "UTC"])
 
+    def test_hourly_peak_shading_uses_the_snapshot_offset(self):
+        peaks = self.run_script(r"""
+process.env.TZ = 'America/Los_Angeles';
+const shaded = mode => aggregateHourly([], mode).hours.filter(h => h.peak).map(h => h.hour);
+rawData = { server_utc_offset_minutes: 345 };
+const east = shaded('local');
+rawData = { server_utc_offset_minutes: -210 };
+const west = shaded('local');
+rawData = {};
+console.log(JSON.stringify({ east, west, legacy: shaded('local'), utc: shaded('utc') }));
+""")
+        self.assertEqual(peaks, {"east": list(range(18, 24)), "west": list(range(9, 15)),
+                                 "legacy": [], "utc": list(range(12, 18))})
+
+    def test_calendar_ranges_use_server_day_with_browser_on_either_side_of_midnight(self):
+        actual = self.run_script(r"""
+const RealDate = Date;
+const ranges = ['today', 'week', 'month', 'prev-month', '7d'];
+const results = [
+  ['America/Los_Angeles', '2026-06-01T00:30:00Z', '2026-06-01 00:30:00'],
+  ['Asia/Kathmandu', '2026-05-31T20:30:00Z', '2026-05-31 20:30:00'],
+].map(([zone, instant, generated_at]) => {
+  process.env.TZ = zone;
+  const now = new RealDate(instant);
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+  };
+  rawData = { generated_at };
+  return {
+    browserDay: now.getDate(),
+    bounds: ranges.map(range => {
+      const { start, end } = getRangeBounds(range);
+      return [start, end];
+    }),
+    refresh: ranges.map(range => rangeIncludesToday(range)),
+  };
+});
+console.log(JSON.stringify(results));
+""")
+        refresh = [True, True, True, False, True]
+        self.assertEqual(actual, [
+            {"browserDay": 31, "refresh": refresh, "bounds": [
+                ["2026-06-01", "2026-06-01"], ["2026-06-01", "2026-06-07"],
+                ["2026-06-01", "2026-06-30"], ["2026-05-01", "2026-05-31"],
+                ["2026-05-26", "2026-06-01"],
+            ]},
+            {"browserDay": 1, "refresh": refresh, "bounds": [
+                ["2026-05-31", "2026-05-31"], ["2026-05-25", "2026-05-31"],
+                ["2026-05-01", "2026-05-31"], ["2026-04-01", "2026-04-30"],
+                ["2026-05-25", "2026-05-31"],
+            ]},
+        ])
+
     def test_rolling_ranges_include_usage_from_a_server_day_ahead(self):
         actual = self.run_script(r"""
 process.env.TZ = 'America/Los_Angeles';
@@ -143,11 +196,10 @@ globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now])); }
 };
 const model = 'claude-sonnet-5';
-const serverDay = now.toISOString().slice(0, 10);
-const daily = ['2025-12-09', serverDay].map(day => ({
+const daily = ['2025-12-09', '2026-03-03', '2026-03-10', '2026-03-11'].map(day => ({
   day, model, input: 1000000, output: 0, cache_read: 0, cache_creation: 0, turns: 1,
 }));
-rawData = { daily_by_model: daily, sessions_all: [] };
+rawData = { generated_at: '2026-03-10 00:00:00', daily_by_model: daily, sessions_all: [] };
 selectedModels = new Set([model]);
 let cost, days;
 renderStats = totals => { cost = totals.cost; };
@@ -158,14 +210,15 @@ const results = ['7d', '30d', '90d'].map(range => {
   applyFilter();
   return { cost, days, refresh: rangeIncludesToday(range) };
 });
-console.log(JSON.stringify({ today: localISODate(now), results }));
+console.log(JSON.stringify({ browserDay: now.getDate(), results }));
 """)
         self.assertEqual(actual, {
-            "today": "2026-03-09",
-            "results": [{"cost": 2, "days": ["2026-03-10"], "refresh": True}] * 3,
+            "browserDay": 9,
+            "results": [{"cost": 2, "days": ["2026-03-10"], "refresh": True}]
+            + [{"cost": 4, "days": ["2026-03-03", "2026-03-10"], "refresh": True}] * 2,
         })
 
-    def test_rolling_ranges_use_named_local_start_dates_and_an_open_end(self):
+    def test_rolling_ranges_use_named_server_start_dates_and_a_closed_end(self):
         bounds = self.run_script(r"""
 process.env.TZ = 'America/Los_Angeles';
 const RealDate = Date;
@@ -173,12 +226,13 @@ const today = new RealDate(2026, 2, 9, 0, 15);
 globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [today])); }
 };
+rawData = { generated_at: '2026-03-09 07:15:00' };
 console.log(JSON.stringify(['7d', '30d', '90d'].map(range => getRangeBounds(range))));
 """)
         self.assertEqual(bounds, [
-            {"start": "2026-03-03", "end": None},
-            {"start": "2026-02-08", "end": None},
-            {"start": "2025-12-10", "end": None},
+            {"start": "2026-03-03", "end": "2026-03-09"},
+            {"start": "2026-02-08", "end": "2026-03-09"},
+            {"start": "2025-12-10", "end": "2026-03-09"},
         ])
 
     def test_rolling_range_keeps_first_day_across_late_evening_dst_jump(self):
@@ -189,31 +243,86 @@ const today = new RealDate(2026, 3, 3, 23, 30);
 globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [today])); }
 };
+rawData = { generated_at: '2026-04-03 23:30:00' };
 console.log(JSON.stringify(getRangeBounds('7d')));
 """)
-        self.assertEqual(bounds, {"start": "2026-03-28", "end": None})
+        self.assertEqual(bounds, {"start": "2026-03-28", "end": "2026-04-03"})
 
-    def test_rolling_range_auto_refresh_at_midnight_uses_one_clock_read(self):
+    def test_open_page_refreshes_across_server_midnight(self):
         result = self.run_script(r"""
 const RealDate = Date;
 let nowReads = 0;
-const before = new RealDate(2026, 3, 3, 23, 59, 59, 999);
-const after = new RealDate(2026, 3, 4, 0, 0, 0, 0);
 globalThis.Date = class extends RealDate {
-  constructor(...args) { super(...(args.length ? args : [nowReads++ === 0 ? before : after])); }
+  constructor(...args) { super(...(args.length ? args : [nowReads++ ? '2026-04-04T00:00:00' : '2026-04-03T23:59:59'])); }
 };
-selectedRange = '7d';
-const intervals = [];
-global.setInterval = (_, delay) => intervals.push(delay);
-scheduleAutoRefresh();
-console.log(JSON.stringify({ intervals, nowReads }));
+window.location.search = '?range=today';
+selectedRange = readURLRange();
+const events = [], renders = [];
+let tick;
+let generated_at = '2026-04-03 23:59:59';
+global.setInterval = (callback, delay) => { tick = callback; events.push(delay); return 1; };
+global.clearInterval = id => { events.push(['clear', id]); tick = undefined; };
+global.fetch = async (url, options) => {
+  events.push([url, options?.method || 'GET']);
+  return { json: async () => ({ all_models: [], generated_at }) };
+};
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  scheduleAutoRefresh();
+  await loadData();
+  generated_at = '2026-04-04 00:00:00';
+  await tick();
+  const updated = elements.meta.innerHTML;
+  setRange('prev-month');
+  console.log(JSON.stringify({ events, nowReads, renders, updated, previous: elements.meta.innerHTML, stopped: !tick }));
+})();
 """)
-        self.assertEqual(result, {"intervals": [30000], "nowReads": 1})
+        self.assertEqual(result, {
+            "events": [["/api/data", "GET"], 30000, ["/api/rescan", "POST"],
+                       ["/api/data", "GET"], ["clear", 1]],
+            "nowReads": 0,
+            "renders": [{"start": "2026-04-03", "end": "2026-04-03"},
+                        {"start": "2026-04-04", "end": "2026-04-04"},
+                        {"start": "2026-03-01", "end": "2026-03-31"}],
+            "updated": "Updated: 2026-04-04 00:00:00<br>Auto-refresh in 30s",
+            "previous": "Updated: 2026-04-04 00:00:00",
+            "stopped": True,
+        })
+
+    def test_first_load_waits_for_server_time_without_rendering_or_rescanning(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const events = [];
+let retry;
+let data = { all_models: [] };
+global.setTimeout = (callback, delay) => { retry = callback; events.push(delay); };
+global.setInterval = (_, delay) => { events.push(delay); return 1; };
+global.fetch = async (url, options) => {
+  events.push([url, options?.method || 'GET']);
+  return { json: async () => data };
+};
+applyFilter = () => { events.push(getRangeBounds(selectedRange)); };
+(async () => {
+  await loadData();
+  const pending = elements.meta.innerHTML;
+  data = { all_models: [], generated_at: '2026-04-04 00:00:00' };
+  if (retry) await retry();
+  console.log(JSON.stringify({ events, pending, loaded: elements.meta.innerHTML }));
+})();
+""")
+        self.assertEqual(actual, {
+            "events": [["/api/data", "GET"], 3000, ["/api/data", "GET"], 30000,
+                       {"start": "2026-04-04", "end": "2026-04-04"}],
+            "pending": "Waiting for server time — retrying…",
+            "loaded": "Updated: 2026-04-04 00:00:00<br>Auto-refresh in 30s",
+        })
 
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""
 const events = [];
 let tick, finishScan;
+rawData = { generated_at: '2026-04-03 23:59:59' };
 global.setInterval = (callback, delay) => { tick = callback; events.push(delay); };
 global.fetch = (url, options) => {
   events.push([url, options.method]);
@@ -235,7 +344,8 @@ scheduleAutoRefresh();
     def test_refresh_updates_model_choices_without_resetting_explicit_filter(self):
         actual = self.run_script(r"""
 let models = ['claude-opus-4-7'];
-global.fetch = async () => ({ json: async () => ({ all_models: models }) });
+global.setInterval = () => 1;
+global.fetch = async () => ({ json: async () => ({ all_models: models, generated_at: '2026-04-03 23:59:59' }) });
 applyFilter = () => {};
 (async () => {
   await loadData();

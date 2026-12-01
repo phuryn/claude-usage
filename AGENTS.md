@@ -91,9 +91,9 @@ Pricing is duplicated in two places that **must stay in sync**:
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
 - `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
 
-Day buckets in the dashboard and CLI use the process's local time zone. The dashboard derives daily totals from the session/day/model rows so cards and tables share the same day keys. Hourly and subagent filters use those same local days. The hourly toggle chooses between each turn's local hour and UTC hour. Dashboard range bounds use the browser's calendar and assume it matches the server's.
+Day buckets in the dashboard and CLI use the process's local time zone. The dashboard derives daily totals from the session/day/model rows so cards and tables share the same day keys. Hourly and subagent filters use those same local days. The dashboard uses the server-local date in `/api/data`'s `generated_at` for range bounds and refresh eligibility. Rolling ranges end on that date, inclusive. In Docker, the container's time zone defines the local day. The hourly toggle chooses between each turn's local hour and UTC hour. Local peak shading uses the snapshot's `server_utc_offset_minutes`.
 
-The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
+The dashboard posts a rescan before its 30-second refresh when the range includes server today. Each new snapshot updates the bounds, including after server midnight. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
 
 The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.
 

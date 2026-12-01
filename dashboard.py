@@ -11,7 +11,7 @@ import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
 from scanner import VERSION, init_db, local_timestamp_sql
 
@@ -247,6 +247,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     conn.close()
 
+    now = datetime.now(timezone.utc).astimezone()
     return {
         "all_models":      all_models,
         "daily_by_model":  [daily_totals[key] for key in sorted(daily_totals)],
@@ -254,7 +255,8 @@ def get_dashboard_data(db_path=DB_PATH):
         "sessions_all":    sessions_all,
         "subagent_by_type": subagent_by_type,
         "top_dispatches":  top_dispatches,
-        "generated_at":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at":    now.strftime("%Y-%m-%d %H:%M:%S"),
+        "server_utc_offset_minutes": int(now.utcoffset().total_seconds() / 60),
     }
 
 
@@ -723,19 +725,12 @@ let hourlyTZ = 'local';  // 'local' or 'utc'
 // 12–17 (matches PDT; during PST the window shifts by 1h — accepted simplification).
 const PEAK_HOURS_UTC = new Set([12, 13, 14, 15, 16, 17]);
 
-// Current local offset, rounded to the nearest hour for the peak-hour shading.
-function localOffsetHours() {
-  return Math.round(-new Date().getTimezoneOffset() / 60);
-}
-
-// Return the UTC hour (0–23) corresponding to a displayed-hour bucket.
-function displayHourToUTC(displayHour, tzMode) {
-  if (tzMode === 'utc') return displayHour;
-  return ((displayHour - localOffsetHours()) % 24 + 24) % 24;
-}
-
 function isPeakHour(displayHour, tzMode) {
-  return PEAK_HOURS_UTC.has(displayHourToUTC(displayHour, tzMode));
+  if (tzMode === 'utc') return PEAK_HOURS_UTC.has(displayHour);
+  const offsetMinutes = rawData?.server_utc_offset_minutes;
+  if (!Number.isFinite(offsetMinutes)) return false;
+  const offsetHours = Math.round(offsetMinutes / 60);
+  return PEAK_HOURS_UTC.has(((displayHour - offsetHours) % 24 + 24) % 24);
 }
 
 function formatHourLabel(h) {
@@ -957,50 +952,35 @@ const RANGE_LABELS = { 'today': 'Today', 'week': 'This Week', 'month': 'This Mon
 const RANGE_TICKS  = { 'today': 1, 'week': 7, 'month': 15, 'prev-month': 15, '7d': 7, '30d': 15, '90d': 13, 'all': 12 };
 const VALID_RANGES = Object.keys(RANGE_LABELS);
 
-// Local calendar date as YYYY-MM-DD. NOT toISOString(), which formats in UTC and
-// shifts the day back in UTC+ timezones (that was the "This Month" bug, #151).
-function localISODate(d) {
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-}
-
 function rangeIncludesToday(range) {
-  if (range === 'all') return true;
-  const today = new Date();
+  if (!rawData) return false;
+  const today = rawData.generated_at.slice(0, 10);
   const { start, end } = getRangeBounds(range, today);
-  const day = localISODate(today);
-  if (start && day < start) return false;
-  if (end && day > end) return false;
-  return true;
+  return (!start || today >= start) && (!end || today <= end);
 }
 
-function getRangeBounds(range, today = new Date()) {
+function getRangeBounds(range, today = rawData.generated_at.slice(0, 10)) {
   if (range === 'all') return { start: null, end: null };
-  const iso = localISODate;
-  if (range === 'today') {
-    const t = iso(today);
-    return { start: t, end: t };
-  }
+  if (range === 'today') return { start: today, end: today };
+
+  // Use UTC for arithmetic on the server's date, independent of browser DST.
+  const date = new Date(today + 'T00:00:00Z');
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const iso = (m, d) => new Date(Date.UTC(year, m, d)).toISOString().slice(0, 10);
   if (range === 'week') {
-    const day = today.getDay();
-    const diffToMon = day === 0 ? 6 : day - 1;
-    const mon = new Date(today); mon.setDate(today.getDate() - diffToMon);
-    const sun = new Date(mon); sun.setDate(mon.getDate() + 6);
-    return { start: iso(mon), end: iso(sun) };
+    const monday = day - (date.getUTCDay() + 6) % 7;
+    return { start: iso(month, monday), end: iso(month, monday + 6) };
   }
   if (range === 'month') {
-    const start = new Date(today.getFullYear(), today.getMonth(), 1);
-    const end = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-    return { start: iso(start), end: iso(end) };
+    return { start: iso(month, 1), end: iso(month + 1, 0) };
   }
   if (range === 'prev-month') {
-    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const end = new Date(today.getFullYear(), today.getMonth(), 0);
-    return { start: iso(start), end: iso(end) };
+    return { start: iso(month - 1, 1), end: iso(month, 0) };
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
-  // Server-local usage can already be on the next day in the browser's evening.
-  return { start: iso(start), end: null };
+  return { start: iso(month, day - days + 1), end: today };
 }
 
 function readURLRange() {
@@ -2004,21 +1984,17 @@ async function loadData() {
   try {
     const resp = await fetch('/api/data');
     const d = await resp.json();
-    if (d.error) {
-      // The server binds and serves before the initial scan finishes, so on a
-      // fresh start the DB may not exist yet. Show a non-destructive notice and
-      // retry instead of nuking the page — once the background scan creates the
-      // DB, the next poll renders normally.
+    if (d.error || !d.generated_at) {
+      // The server can respond before the initial scan has created the database.
+      const retrying = rawData === null || rangeIncludesToday(selectedRange);
       const meta = document.getElementById('meta');
-      if (meta) meta.innerHTML = esc(d.error) + ' — retrying…';
+      if (meta) meta.innerHTML = esc(d.error || 'Waiting for server time') + (retrying ? ' — retrying…' : '');
       if (rawData === null) setTimeout(loadData, 3000);
       return;
     }
-    const refreshNote = rangeIncludesToday(selectedRange) ? '<br>Auto-refresh in 30s' : '';
-    document.getElementById('meta').innerHTML = 'Updated: ' + esc(d.generated_at) + refreshNote;
-
     const isFirstLoad = rawData === null;
     rawData = d;
+    scheduleAutoRefresh();
 
     if (isFirstLoad) {
       // Mark default TZ button active
@@ -2038,6 +2014,7 @@ async function loadData() {
     applyFilter();
   } catch(e) {
     console.error(e);
+    if (rawData === null) setTimeout(loadData, 3000);
   }
 }
 
@@ -2058,9 +2035,16 @@ async function autoRefreshTick() {
 }
 
 function scheduleAutoRefresh() {
-  if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
-  if (rangeIncludesToday(selectedRange)) {
+  if (!rawData) return;
+  const includesToday = rangeIncludesToday(selectedRange);
+  const refreshNote = includesToday ? '<br>Auto-refresh in 30s' : '';
+  document.getElementById('meta').innerHTML = 'Updated: ' + esc(rawData.generated_at) + refreshNote;
+
+  if (includesToday && autoRefreshTimer === null) {
     autoRefreshTimer = setInterval(autoRefreshTick, 30000);
+  } else if (!includesToday && autoRefreshTimer !== null) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
   }
 }
 
@@ -2281,7 +2265,6 @@ initSectionNav();
 selectedRange = readURLRange();
 document.getElementById('range-select').value = selectedRange;
 loadData();
-scheduleAutoRefresh();
 </script>
 </body>
 </html>
@@ -2379,6 +2362,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
