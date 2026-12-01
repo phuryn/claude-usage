@@ -134,6 +134,22 @@ console.log(JSON.stringify([tzDisplayName('local'), tzDisplayName('utc')]));
 """)
         self.assertEqual(labels, ["Server local", "UTC"])
 
+    def test_rolling_ranges_end_today_and_span_the_named_local_days(self):
+        bounds = self.run_script(r"""
+process.env.TZ = 'America/Los_Angeles';
+const RealDate = Date;
+const today = new RealDate(2026, 2, 9, 0, 15);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [today])); }
+};
+console.log(JSON.stringify(['7d', '30d', '90d'].map(getRangeBounds)));
+""")
+        self.assertEqual(bounds, [
+            {"start": "2026-03-03", "end": "2026-03-09"},
+            {"start": "2026-02-08", "end": "2026-03-09"},
+            {"start": "2025-12-10", "end": "2026-03-09"},
+        ])
+
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""
 const events = [];
@@ -263,6 +279,14 @@ class TestDashboardRequests(unittest.TestCase):
         ):
             with self.subTest(method=method, headers=headers):
                 self.assertEqual(self.request(method, path, headers)[0], expected)
+
+    def test_dashboard_identity_page_does_not_read_the_snapshot(self):
+        with mock.patch.object(dashboard, "get_dashboard_data") as snapshot:
+            status, body = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<title>Claude Code Usage Dashboard</title>", body)
+        self.assertIn(b"fetch('/api/data')", body)
+        snapshot.assert_not_called()
 
     def test_wildcard_bind_accepts_lan_hostname(self):
         with dashboard.ThreadingHTTPServer(("0.0.0.0", 0), dashboard.DashboardHandler) as server:

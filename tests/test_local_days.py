@@ -160,14 +160,15 @@ with patch.object(cli, 'date', wraps=date) as clock:
         )
 
     def test_stats_uses_local_period_and_average_cutoff(self):
-        self.add_turn("2026-10-31T22:59:59.999Z", 400, "outside-window")
-        self.add_turn("2026-10-31T23:00:00.000Z", 100, "first-day")
-        self.add_turn("2026-11-01T12:00:00.123Z", 200, "first-day")
-        self.add_turn("2026-11-30T23:30:00.123Z", 500, "last-day")
+        self.add_turn("2026-11-01T22:59:59.999Z", 400, "before-window")
+        self.add_turn("2026-11-01T23:00:00.000Z", 100, "first-day")
+        self.add_turn("2026-11-02T12:00:00.123Z", 200, "first-day")
+        self.add_turn("2026-12-01T22:59:59.999Z", 500, "last-day")
+        self.add_turn("2026-12-01T23:00:00.000Z", 900, "after-window")
         output = self.cli(CENTRAL_EUROPE, "stats", "2026-12-01")
 
-        self.assertIn("Period:           2026-10-31 to 2026-12-01", output)
-        self.assertIn("Total turns:      4", output)
+        self.assertIn("Period:           2026-11-01 to 2026-12-02", output)
+        self.assertIn("Total turns:      5", output)
         self.assertIn("Input:   400", output)
 
     def test_malformed_hour_preserves_totals_without_an_hourly_bar(self):

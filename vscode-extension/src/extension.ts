@@ -121,9 +121,6 @@ class Extension {
     const port = await resolveStablePort(configuredPort, savedPort, host);
     void this.context.workspaceState.update(LAST_PORT_KEY, port);
     const url = `http://${host}:${port}/`;
-    // Probe a dashboard-specific endpoint so we don't get fooled by some
-    // other localhost service listening on the same port.
-    const probeUrl = `http://${host}:${port}/api/data`;
     // --no-browser: the dashboard is embedded in the webview, so the bundled
     // cli.py must not also pop a system browser (it does by default for CLI users).
     // --surface vscode: tells the dashboard it's embedded so its footer shows the
@@ -144,11 +141,9 @@ class Extension {
     const manager = new ServerManager({
       command: spawnArgs.command,
       args: spawnArgs.args,
-      url: probeUrl,
+      url,
       output: this.toSink(),
-      // Cold start can be slow the first time: spawning Python, opening the DB,
-      // and (once, after upgrade) backfilling session topics across the whole
-      // history before /api/data answers. Give it 20s before giving up.
+      // Allow time for Python to start and bind on slower machines.
       readinessTimeoutMs: 20_000,
     });
     this.server = manager;

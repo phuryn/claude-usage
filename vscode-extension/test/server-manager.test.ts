@@ -225,8 +225,7 @@ describe("ServerManager", () => {
 describe("default probe (integration via fake http server)", () => {
   // Live test of the default probe behavior — start a tiny http server that
   // returns various responses and confirm only the right shape passes.
-  // This is the strictness Codex asked for: any old localhost service
-  // returning 404/HTML on /api/data must NOT be treated as healthy.
+  // The actual HTTP probe must recognize the dashboard on the shared port.
 
   import("node:http").then(/* type-only resolve so vitest doesn't get confused */);
 
@@ -238,64 +237,48 @@ describe("default probe (integration via fake http server)", () => {
         const addr = server.address();
         if (!addr || typeof addr === "string") throw new Error("no addr");
         resolve({
-          url: `http://127.0.0.1:${addr.port}/api/data`,
+          url: `http://127.0.0.1:${addr.port}/`,
           close: () => server.close(),
         });
       });
     });
   }
 
-  it("accepts 200 + dashboard-shape JSON", async () => {
-    const srv = await makeServer((_req, res) => {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ all_models: ["claude-opus-4-7"], daily_by_model: [], sessions_all: [] }));
+  it("becomes ready from the dashboard page while the usage snapshot is stalled", async () => {
+    const requests: string[] = [];
+    const srv = await makeServer((req, res) => {
+      requests.push(req.url);
+      if (req.url === "/api/data") return; // No bytes until the snapshot is ready.
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<title>Claude Code Usage Dashboard</title><script>fetch('/api/data')</script>");
+    });
+    const mgr = new ServerManager({
+      command: "noop",
+      args: [],
+      url: srv.url,
+      output: new MemorySink(),
+      spawnFn: () => new FakeProcess(),
+      readinessTimeoutMs: 500,
+      readinessPollMs: 30,
     });
     try {
-      const mgr = new ServerManager({
-        command: "noop",
-        args: [],
-        url: srv.url,
-        output: new MemorySink(),
-        spawnFn: () => new FakeProcess(),
-        // intentionally NOT injecting probeFn so the real one runs
-        readinessTimeoutMs: 500,
-        readinessPollMs: 30,
-      });
       await mgr.start();
       expect(mgr.status).toBe("ready");
-      mgr.dispose();
+      expect(requests).toEqual(["/"]);
     } finally {
+      mgr.dispose();
       srv.close();
     }
   });
 
-  it("accepts 200 + DB-missing 'error' JSON (also our server)", async () => {
+  it.each([
+    ["unrelated JSON", { greeting: "hello" }],
+    ["snapshot JSON", { all_models: [], daily_by_model: [], sessions_all: [] }],
+    ["error JSON", { error: "Database not found. Run: python cli.py scan" }],
+  ])("rejects 200 with %s", async (_label, body) => {
     const srv = await makeServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Database not found. Run: python cli.py scan" }));
-    });
-    try {
-      const mgr = new ServerManager({
-        command: "noop",
-        args: [],
-        url: srv.url,
-        output: new MemorySink(),
-        spawnFn: () => new FakeProcess(),
-        readinessTimeoutMs: 500,
-        readinessPollMs: 30,
-      });
-      await mgr.start();
-      expect(mgr.status).toBe("ready");
-      mgr.dispose();
-    } finally {
-      srv.close();
-    }
-  });
-
-  it("rejects 200 + JSON that isn't dashboard-shaped", async () => {
-    const srv = await makeServer((_req, res) => {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ greeting: "hello" }));
+      res.end(JSON.stringify(body));
     });
     try {
       const mgr = new ServerManager({
@@ -334,10 +317,10 @@ describe("default probe (integration via fake http server)", () => {
     }
   });
 
-  it("rejects 200 + non-JSON body (HTML)", async () => {
+  it("rejects 200 with a matching title alone", async () => {
     const srv = await makeServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/html" });
-      res.end("<html><body>some other server</body></html>");
+      res.end("<title>Claude Code Usage Dashboard</title><body>some other server</body>");
     });
     try {
       const mgr = new ServerManager({

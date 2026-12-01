@@ -374,8 +374,9 @@ def cmd_stats():
         WHERE COALESCE(is_subagent, 0) = 1
     """).fetchone()
 
-    # Daily average using the dashboard's Last 30 Days lower bound.
-    start = date.today() - timedelta(days=30)
+    # Match the dashboard's 30 local calendar days ending today.
+    today = date.today()
+    start = today - timedelta(days=29)
     daily_avg = conn.execute(f"""
         SELECT
             AVG(daily_inp) as avg_inp,
@@ -386,10 +387,10 @@ def cmd_stats():
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out
             FROM turns
-            WHERE day >= ?
+            WHERE day BETWEEN ? AND ?
             GROUP BY day
         )
-    """, (start.isoformat(),)).fetchone()
+    """, (start.isoformat(), today.isoformat())).fetchone()
 
     # Build total cost across all models
     total_cost = sum(
@@ -451,11 +452,8 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
 
     # Keep the startup scan in a background thread so the server can bind and
     # serve without waiting for a large ~/.claude/projects backlog, which can
-    # take well over a minute. This matters because
-    # the VS Code extension kills the process if it doesn't answer /api/data
-    # within ~10s (see vscode-extension/src/server-manager.ts). Serving up front
-    # means the port is live immediately; the dashboard shows whatever's already
-    # in the DB and auto-refreshes as the background scan commits new data.
+    # take well over a minute. The VS Code extension can verify the dashboard
+    # page as soon as the server binds. Usage fills in as the scan commits.
     #
     # Capture cmd_scan into a local so the background thread closes over the
     # current binding — keeps the test suite's mock.patch(cli.cmd_scan) effective

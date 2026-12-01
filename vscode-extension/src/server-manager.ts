@@ -151,16 +151,13 @@ function delay(ms: number): Promise<void> {
 }
 
 /**
- * Built-in readiness probe — true only on a 200 OK whose body parses as
- * JSON containing keys we expect from the dashboard's `/api/data` endpoint.
- *
- * Stricter than "anything <500" because a random localhost service on the
- * same port can still return 404, and we don't want to mistake that for
- * "our server is up."
+ * Identify the dashboard page by markers shared by older CLI builds, too.
+ * The page is served independently of the usage snapshot and background scan.
  */
 function defaultProbe(url: string): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(url, { timeout: 1_500 }, (res) => {
+      res.on("error", () => resolve(false));
       if (res.statusCode !== 200) {
         res.resume();
         resolve(false);
@@ -169,18 +166,11 @@ function defaultProbe(url: string): Promise<boolean> {
       const chunks: Buffer[] = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
-        try {
-          const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-          // /api/data returns { all_models, daily_by_model, sessions_all, ... }
-          // OR { error: "..." } if the DB doesn't exist yet. Either is OUR server.
-          const ok =
-            typeof body === "object" &&
-            body !== null &&
-            ("all_models" in body || "error" in body);
-          resolve(ok);
-        } catch {
-          resolve(false);
-        }
+        const html = Buffer.concat(chunks).toString("utf-8");
+        resolve(
+          html.includes("<title>Claude Code Usage Dashboard</title>") &&
+          html.includes("fetch('/api/data')"),
+        );
       });
     });
     req.on("error", () => resolve(false));

@@ -73,10 +73,10 @@ def get_dashboard_data(db_path=DB_PATH):
         FROM turns
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
         GROUP BY local_bucket, hour, COALESCE(NULLIF(model, ''), 'unknown')
-        HAVING local_bucket IS NOT NULL AND hour BETWEEN 0 AND 23
         ORDER BY local_bucket, hour, model
     """).fetchall()
 
+    # Validate grouped rows here to avoid a second SQL time conversion per turn.
     hourly_by_model = [{
         "day":    r["local_bucket"][:10],
         "hour":   r["hour"],
@@ -84,7 +84,7 @@ def get_dashboard_data(db_path=DB_PATH):
         "model":  r["model"],
         "output": r["output"] or 0,
         "turns":  r["turns"] or 0,
-    } for r in hourly_rows]
+    } for r in hourly_rows if r["local_bucket"] is not None and 0 <= r["hour"] < 24]
 
     # ── All sessions (client filters by range and model) ──────────────────────
     session_rows = conn.execute(f"""
@@ -998,9 +998,9 @@ function getRangeBounds(range) {
     return { start: iso(start), end: iso(end) };
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return { start: iso(d), end: null };
+  const start = new Date(today);
+  start.setDate(today.getDate() - (days - 1));
+  return { start: iso(start), end: iso(today) };
 }
 
 function readURLRange() {

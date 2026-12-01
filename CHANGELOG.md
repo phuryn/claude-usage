@@ -5,6 +5,11 @@
 ### Dashboard / CLI
 
 - Grouped usage and applied date filters by local calendar day, including across daylight-saving changes.
+- Fixed the rolling ranges and the CLI's 30-day average to cover exactly the named number of local calendar days ending today.
+
+### VS Code extension
+
+- Fixed sidebar startup on large histories by checking readiness through the dashboard page.
 
 ## v1.5.8 — 2026-12-01
 
