@@ -86,6 +86,9 @@ The dashboard is available at **http://127.0.0.1:9898** on the Docker host.
 The script builds the image, then runs the container with:
 - `~/.claude` mounted **read-only** — the container can read your transcripts but cannot modify them
 - A named Docker volume (`claude-usage-data`) for the SQLite database — persisted across restarts, isolated from your home directory
+- Container port `8080` published on the host's loopback interface
+
+The image sets `CLAUDE_USAGE_DOCKER=1` and binds to `0.0.0.0` inside the container. This makes the dashboard require a loopback `Host` and the dashboard's own origin for browser rescans. When running the image directly, publish the port with `-p 127.0.0.1:9898:8080`. The image applies the same checks to both paths.
 
 ---
 

@@ -993,8 +993,8 @@ function setRange(range) {
   const sel = document.getElementById('range-select');
   if (sel) sel.value = range;  // keep the dropdown in sync with programmatic calls
   updateURL();
-  applyFilter();
   scheduleAutoRefresh();
+  return loadData(true);
 }
 
 function setHourlyTZ(mode) {
@@ -1225,7 +1225,7 @@ function sortSessions(sessions) {
 
 // ── Aggregation & filtering ────────────────────────────────────────────────
 function applyFilter() {
-  if (!rawData) return;
+  if (!rawData || appliedLoad < rangeLoad) return;
 
   const { start, end } = getRangeBounds(selectedRange);
 
@@ -1980,20 +1980,29 @@ async function triggerRescan() {
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
-async function loadData() {
+let lastLoad = 0;
+let appliedLoad = 0;
+let rangeLoad = 0;
+let loadRetryTimer = null;
+async function loadData(forRange = false) {
+  clearTimeout(loadRetryTimer);
+  loadRetryTimer = null;
+  const load = ++lastLoad;
+  if (forRange) rangeLoad = load;
   try {
     const resp = await fetch('/api/data');
     const d = await resp.json();
+    // A selected range needs a snapshot requested after the selection. An
+    // older response must also never overwrite a snapshot already rendered.
+    if (load < Math.max(rangeLoad, appliedLoad)) return;
     if (d.error || !d.generated_at) {
-      // The server can respond before the initial scan has created the database.
-      const retrying = rawData === null || rangeIncludesToday(selectedRange);
-      const meta = document.getElementById('meta');
-      if (meta) meta.innerHTML = esc(d.error || 'Waiting for server time') + (retrying ? ' — retrying…' : '');
-      if (rawData === null) setTimeout(loadData, 3000);
-      return;
+      throw new Error(d.error || 'Waiting for server time');
     }
+    clearTimeout(loadRetryTimer);
+    loadRetryTimer = null;
     const isFirstLoad = rawData === null;
     rawData = d;
+    appliedLoad = load;
     scheduleAutoRefresh();
 
     if (isFirstLoad) {
@@ -2013,8 +2022,13 @@ async function loadData() {
 
     applyFilter();
   } catch(e) {
-    console.error(e);
-    if (rawData === null) setTimeout(loadData, 3000);
+    if (load !== lastLoad) return;
+    const needsSnapshot = rawData === null || appliedLoad < rangeLoad;
+    const retrying = needsSnapshot || rangeIncludesToday(selectedRange);
+    const meta = document.getElementById('meta');
+    if (meta) meta.innerHTML = esc(e.message) + (retrying ? ' — retrying…' : '');
+    // A selected range still needs its first snapshot, even when it never polls.
+    if (needsSnapshot) loadRetryTimer = setTimeout(loadData, 3000);
   }
 }
 
@@ -2312,7 +2326,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         pass
 
     def allow_request(self, check_origin=False):
-        if not is_loopback(self.server.server_address[0]):
+        if not is_loopback(self.server.server_address[0]) and os.environ.get("CLAUDE_USAGE_DOCKER") != "1":
             return True
 
         hosts = self.headers.get_all("Host", [])

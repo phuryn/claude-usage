@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the Claude Usage VS Code extension on macOS / Linux / WSL.
 # Usage:  ./scripts/install.sh [path/to/file.vsix]
-# Picks the first .vsix in the extension root, or builds one if none exists.
+# Builds a .vsix from the lockfile unless an existing .vsix path is passed.
 
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,7 +25,10 @@ find_code_cli() {
 vsix="${1-}"
 if [ -z "$vsix" ]; then
     cd "$repo_root"
-    [ -d node_modules ] || npm install
+    if ! npm ci --include=dev; then
+        echo "Could not install the locked extension dependencies (npm ci failed)." >&2
+        exit 1
+    fi
     rm -f *.vsix
     npm run package
     vsix="$(ls -t "$repo_root"/*.vsix 2>/dev/null | head -1 || true)"

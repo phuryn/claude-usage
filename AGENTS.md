@@ -72,7 +72,7 @@ These three things will bite you if you don't know them:
 
 2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` skips or replaces a turn whose `message_id` is already stored — so session totals would drift. `_recompute_session_totals` (the `UPDATE sessions ... (SELECT SUM ... FROM turns)` block) reconciles this. Preserve it if you refactor scan logic.
 
-3. **Session primary model priority is opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
+3. **Session primary model priority is fable = mythos > opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
 
 ### Cost calculation
 
@@ -94,7 +94,7 @@ Pricing is duplicated in two places that **must stay in sync**:
 
 Day buckets in the dashboard and CLI use the process's local time zone. The dashboard derives daily totals from the session/day/model rows so cards and tables share the same day keys. Hourly and subagent filters use those same local days. The dashboard uses the server-local date in `/api/data`'s `generated_at` for range bounds and refresh eligibility. Rolling ranges end on that date, inclusive. In Docker, the container's time zone defines the local day. The hourly toggle chooses between each turn's local hour and UTC hour. Local peak shading uses the snapshot's `server_utc_offset_minutes`.
 
-The dashboard posts a rescan before its 30-second refresh when the range includes server today. Each new snapshot updates the bounds, including after server midnight. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
+The dashboard posts a rescan before its 30-second refresh when the range includes server today. Selecting a range fetches a fresh snapshot before rendering its server-calendar bounds. Failed range loads retry every three seconds until a snapshot arrives or a newer selection takes over. On loopback binds and in the Docker image (`CLAUDE_USAGE_DOCKER=1`), requests require a loopback `Host` and browser rescans require the dashboard's own origin. The Docker launcher inherits the image's settings and publishes only to host loopback. Direct HTTP clients can omit `Origin`.
 
 The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.
 
@@ -145,7 +145,7 @@ Publishing to the two marketplaces stays a separate, explicit step after the Git
 - **VS Code Marketplace:** `gh workflow run marketplace-publish.yml --ref main -f release_tag=vX.Y.Z`. [`.github/workflows/marketplace-publish.yml`](.github/workflows/marketplace-publish.yml) uses Trusted Publishing (`vsce publish --oidc`), so no token exists anywhere. It depends on a Trusted Publishing policy on the `PawelHuryn` publisher naming owner `phuryn`, repo `claude-usage`, workflow `marketplace-publish.yml` and environment `marketplace`. The `marketplace` GitHub environment admits only `main` and `v*` tags. Renaming the file or the environment breaks publishing until the policy is edited to match.
 - **Open VSX:** `gh release download vX.Y.Z --pattern "claude-usage-phuryn-X.Y.Z.vsix"`, then from `vscode-extension/` run `npm run publish:ovsx -- --vsix <that file>`. [`scripts/publish-ovsx.mjs`](vscode-extension/scripts/publish-ovsx.mjs) reads the token from `OVSX_PAT` / `OPEN_VSX_API_KEY` or `vscode-extension/.env` (gitignored), and falls back to reading the sibling `../grok-build-vscode/.env`: the namespace (`PawelHuryn`) is shared, so that file holds the same key.
 
-Both mirror the sibling repo's tools under this extension's own names, so neither repo's tooling overwrites the other's.
+Both mirror the sibling repo's tools under this extension's own names, so neither repo's tooling overwrites the other's. Packaging and publishing use the local CLIs pinned in `vscode-extension/package-lock.json`. For direct commands, use Node.js 22 or newer and run `npm ci` in `vscode-extension/` first.
 
 **The release step asserts `vscode-extension/package.json`'s version equals the CHANGELOG version and fails loudly if not** — the `.vsix` filename embeds the package version, so a mismatch would mislabel the asset. If you forget the bump, the tag is still created but the Release step fails; bump `package.json` and create the Release by hand (`gh release create vX.Y.Z --notes-file <section> vscode-extension/<name>-X.Y.Z.vsix`), since a same-commit re-push won't re-add the heading to re-trigger the workflow.
 

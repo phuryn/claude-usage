@@ -71,7 +71,7 @@ else
   WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
   echo "⬇️   Downloading $VSIX_NAME from the $TAG release..."
   gh release download "$TAG" --repo "$REPO_SLUG" --pattern "$VSIX_NAME" --dir "$WORK"
-  ( cd "$REPO_DIR/vscode-extension" && node scripts/publish-ovsx.mjs --vsix "$(native_path "$WORK/$VSIX_NAME")" )
+  ( cd "$REPO_DIR/vscode-extension" && npm ci && npm run publish:ovsx -- --vsix "$(native_path "$WORK/$VSIX_NAME")" )
 fi
 
 # ── 2. VS Code Marketplace (Trusted Publishing) ──────────────────────────────

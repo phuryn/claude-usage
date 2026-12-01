@@ -44,7 +44,7 @@ code --install-extension claude-usage-phuryn-<version>.vsix
 
 ### Build and install from source
 
-Clone the repo and run the install script for your platform. Each script **builds** the `.vsix` (`npm install` + `vsce package`) and then installs it via `code --install-extension` — you don't need an existing `.vsix`, the script produces one.
+Use Node.js 22 or newer to build from source. Clone the repo and run the install script for your platform. On each build, the script runs `npm ci --include=dev` to install the locked build dependencies, builds a `.vsix` with `npm run package`, and installs it via `code --install-extension`. To install a prebuilt `.vsix` with a script, pass its path as the first argument.
 
 **macOS / Linux / WSL** (bash):
 
@@ -54,12 +54,12 @@ cd claude-usage/vscode-extension
 ./scripts/install.sh
 ```
 
-**Windows** — run the script *in PowerShell*. Invoking `.\scripts\install.ps1` from Git Bash (or double-clicking it) just opens the file in an editor, because Windows maps `.ps1` to "Edit", not "Run". The line below runs it regardless of which shell you're in or your execution-policy setting:
+**Windows** (PowerShell or Git Bash):
 
 ```powershell
 git clone https://github.com/phuryn/claude-usage
 cd claude-usage/vscode-extension
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+powershell -ExecutionPolicy Bypass -File ./scripts/install.ps1
 ```
 
 ---

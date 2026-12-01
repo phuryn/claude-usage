@@ -105,7 +105,7 @@ jobs:
         if: steps.detect.outputs.version != ''
         uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: vscode-extension/package-lock.json
 

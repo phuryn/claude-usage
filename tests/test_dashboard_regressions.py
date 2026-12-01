@@ -274,13 +274,13 @@ updateURL = () => {};
   generated_at = '2026-04-04 00:00:00';
   await tick();
   const updated = elements.meta.innerHTML;
-  setRange('prev-month');
+  await setRange('prev-month');
   console.log(JSON.stringify({ events, nowReads, renders, updated, previous: elements.meta.innerHTML, stopped: !tick }));
 })();
 """)
         self.assertEqual(result, {
             "events": [["/api/data", "GET"], 30000, ["/api/rescan", "POST"],
-                       ["/api/data", "GET"], ["clear", 1]],
+                       ["/api/data", "GET"], ["clear", 1], ["/api/data", "GET"]],
             "nowReads": 0,
             "renders": [{"start": "2026-04-03", "end": "2026-04-03"},
                         {"start": "2026-04-04", "end": "2026-04-04"},
@@ -289,6 +289,132 @@ updateURL = () => {};
             "previous": "Updated: 2026-04-04 00:00:00",
             "stopped": True,
         })
+
+    def test_selecting_previous_month_after_server_month_rollover(self):
+        actual = self.run_script(r"""
+selectedRange = 'prev-month';
+let generated_at = '2026-03-31 23:59:59';
+const renders = [];
+let intervals = 0, loads = 0;
+global.setInterval = () => ++intervals;
+global.clearInterval = () => {};
+global.fetch = async () => {
+  loads++;
+  const snapshot = { all_models: [], generated_at };
+  return { json: async () => snapshot };
+};
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  generated_at = '2026-04-01 00:00:00';
+  const today = setRange('today');
+  const previous = setRange('prev-month');
+  await Promise.all([today, previous]);
+  console.log(JSON.stringify({ renders, loads, intervals, stopped: autoRefreshTimer === null }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-02-01", "end": "2026-02-28"},
+                        {"start": "2026-03-01", "end": "2026-03-31"}],
+            "loads": 3,
+            "intervals": 1,
+            "stopped": True,
+        })
+
+    def test_outstanding_refresh_cannot_replace_range_selection_snapshot(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [];
+let finishOldLoad;
+rawData = { generated_at: '2026-03-31 23:59:58' };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = () => new Promise(resolve => { finishOldLoad = resolve; });
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  const old = loadData();
+  global.fetch = async () => ({ json: async () => ({ all_models: [], generated_at: '2026-04-01 00:00:00' }) });
+  await setRange('prev-month');
+  finishOldLoad({ json: async () => ({ all_models: [], generated_at: '2026-03-31 23:59:59' }) });
+  await old;
+  console.log(JSON.stringify({ renders, date: rawData.generated_at, stopped: autoRefreshTimer === null }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-03-01", "end": "2026-03-31"}],
+            "date": "2026-04-01 00:00:00",
+            "stopped": True,
+        })
+
+    def test_failed_previous_month_load_retries_until_the_range_renders(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [], delays = [], requests = [];
+let failures = 0;
+let retry;
+global.setTimeout = (callback, delay) => { retry = callback; delays.push(delay); return 1; };
+global.clearTimeout = () => { retry = undefined; };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = async (url, options) => {
+  requests.push([url, options?.method || 'GET']);
+  if (failures-- > 0) throw new TypeError('Failed to fetch');
+  return { json: async () => ({ all_models: [], generated_at: '2026-04-04 00:00:00' }) };
+};
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  failures = 2;
+  await setRange('prev-month');
+  const firstError = elements.meta.innerHTML;
+  if (retry) await retry();
+  const retryError = elements.meta.innerHTML;
+  if (retry) await retry();
+  console.log(JSON.stringify({ renders, delays, requests, firstError, retryError,
+    loaded: elements.meta.innerHTML, stopped: autoRefreshTimer === null, pending: !!retry }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-04-04", "end": "2026-04-04"},
+                        {"start": "2026-03-01", "end": "2026-03-31"}],
+            "delays": [3000, 3000],
+            "requests": [["/api/data", "GET"]] * 4,
+            "firstError": "Failed to fetch — retrying…",
+            "retryError": "Failed to fetch — retrying…",
+            "loaded": "Updated: 2026-04-04 00:00:00",
+            "stopped": True,
+            "pending": False,
+        })
+
+    def test_new_range_cancels_failed_selection_retry(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [];
+let retry, loads = 0;
+global.setTimeout = (callback) => { retry = callback; return 1; };
+global.clearTimeout = () => { retry = undefined; };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = async () => {
+  const data = ++loads === 2 ? { error: 'Server unavailable' } :
+    { all_models: [], generated_at: '2026-04-04 00:00:00' };
+  return { json: async () => data };
+};
+applyFilter = () => { renders.push(selectedRange); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  await setRange('prev-month');
+  const wasRetrying = !!retry;
+  await setRange('7d');
+  console.log(JSON.stringify({ renders, loads, wasRetrying, pending: !!retry }));
+})();
+""")
+        self.assertEqual(actual, {"renders": ["today", "7d"], "loads": 3,
+                                  "wasRetrying": True, "pending": False})
 
     def test_first_load_waits_for_server_time_without_rendering_or_rescanning(self):
         actual = self.run_script(r"""
@@ -466,6 +592,29 @@ class TestDashboardRequests(unittest.TestCase):
                                      "Origin": "http://usage.example.test:9898"}, server.server_port)
             thread.join(5)
             self.assertEqual(status, 200)
+
+    def test_docker_bind_requires_loopback_host_and_same_post_origin(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_DOCKER": "1"}), \
+             dashboard.ThreadingHTTPServer(("0.0.0.0", 0), dashboard.DashboardHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+            thread.start()
+            try:
+                for method, route, host, origin, expected in (
+                    ("GET", "/", "external.example:9898", None, 403),
+                    ("GET", "/api/data", "127.0.0.1:9898", None, 200),
+                    ("GET", "/api/data", "localhost:9898", None, 200),
+                    ("GET", "/api/data", "[::1]:9898", None, 200),
+                    ("POST", "/api/rescan", "127.0.0.1:9898", "http://127.0.0.1:9999", 403),
+                    ("POST", "/api/rescan", "127.0.0.1:9898", "http://127.0.0.1:9898", 200),
+                ):
+                    with self.subTest(method=method, host=host, origin=origin):
+                        headers = {"Host": host}
+                        if origin:
+                            headers["Origin"] = origin
+                        self.assertEqual(self.request(method, route, headers, server.server_port)[0], expected)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_post_does_not_overlap_startup_or_another_post(self):
         for startup in (True, False):

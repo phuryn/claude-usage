@@ -1,6 +1,6 @@
 # Install the Claude Usage VS Code extension on Windows.
 # Usage:  .\scripts\install.ps1 [path\to\file.vsix]
-# Picks the first .vsix in the extension root, or builds one if none exists.
+# Builds a .vsix from the lockfile unless an existing .vsix path is passed.
 
 [CmdletBinding()]
 param(
@@ -26,9 +26,15 @@ function Find-CodeCli {
 
 if (-not $Vsix) {
     Set-Location -LiteralPath $ExtRoot
-    if (-not (Test-Path "node_modules")) { npm install }
+    npm ci --include=dev
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not install the locked extension dependencies (npm ci exited with code $LASTEXITCODE)."
+    }
     Get-ChildItem -Path $ExtRoot -Filter "*.vsix" | Remove-Item -Force -ErrorAction SilentlyContinue
     npm run package
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not package the extension (npm run package exited with code $LASTEXITCODE)."
+    }
     $Vsix = (Get-ChildItem -Path $ExtRoot -Filter "*.vsix" | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 }
 
@@ -39,4 +45,7 @@ if (-not $Vsix -or -not (Test-Path $Vsix)) {
 $CodeCli = Find-CodeCli
 Write-Output "Installing $Vsix via $CodeCli ..."
 & $CodeCli --install-extension $Vsix --force
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not install the VS Code extension ($CodeCli exited with code $LASTEXITCODE)."
+}
 Write-Output "Done. Reload VS Code (Ctrl+Shift+P -> Reload Window) to see the Claude Usage sidebar."

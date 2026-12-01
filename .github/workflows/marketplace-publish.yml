@@ -42,6 +42,10 @@ jobs:
     environment: marketplace
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -60,7 +64,12 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "claude-usage-phuryn-${TAG#v}.vsix" --dir dist
           ls -l dist
 
+      - name: Install locked VS Code publishing tools
+        working-directory: vscode-extension
+        run: npm ci
+
       - name: Publish with OIDC
+        working-directory: vscode-extension
         env:
           TAG: ${{ inputs.release_tag }}
-        run: npx --yes @vscode/vsce@4.1.0 publish --oidc --packagePath "dist/claude-usage-phuryn-${TAG#v}.vsix"
+        run: node ./node_modules/@vscode/vsce/vsce publish --oidc --packagePath "../dist/claude-usage-phuryn-${TAG#v}.vsix"
