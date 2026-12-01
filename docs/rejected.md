@@ -17,6 +17,8 @@ Rounds are numbered in one sequence per repository; "Audit" is the 2026-12-01 st
 | Audit A12 | Another local process can take the extension's port during startup. | Needs hostile software already running on the machine. | 2026-12-01 |
 | 012 #3 | Another container on Docker's default bridge network can reach the dashboard's listener directly and send a loopback `Host`. | Needs hostile software already running on the machine (as Audit A12); the launcher uses its own network. | 2026-12-01 |
 | 013 #2 | Clicking the Sessions CSV link between choosing a range and its snapshot arriving exports the previous range's sessions. | Needs two acts inside one local fetch, normally milliseconds; the export follows the rendered table. | 2026-12-01 |
+| 014 #1 | `install.sh` run from WSL against a Windows checkout made with CRLF line endings fails at its first line. | The README clones inside WSL; reusing a Windows `autocrlf` checkout from WSL is uncommon, and the failure is immediate and visible. | 2026-12-01 |
+| 014 #2 | A source install deletes `.vsix` files kept in `vscode-extension/` before building. | That folder holds the script's own build output; every release `.vsix` stays downloadable from GitHub Releases. | 2026-12-01 |
 | 008 #4 | A subagent dispatch that runs across midnight is filtered by its start day. | Rare; the dispatch still counts once, on one day. | 2026-12-01 |
 | 008 #5 | Timestamps carrying an explicit offset instead of `Z` land in the wrong hour in the hourly chart's UTC mode. | Claude Code always writes `Z`; only hand-made sources differ. | 2026-12-01 |
 | 009 #2 | `cli.py stats` averages per active day, not per calendar day. | A long-standing definition, not a defect; changing it would be a design change. | 2026-12-01 |
