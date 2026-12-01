@@ -110,12 +110,14 @@ export class DashboardSidebar implements vscode.WebviewViewProvider {
   private failed = false;
   private readonly onShow: () => void;
   private readonly extensionUri: vscode.Uri | undefined;
+  private readonly onOpen: () => void;
   private iconUri = "";
   private cspSource = "";
 
-  constructor(onShow: () => void = () => {}, extensionUri?: vscode.Uri) {
+  constructor(onShow: () => void = () => {}, extensionUri?: vscode.Uri, onOpen: () => void = () => {}) {
     this.onShow = onShow;
     this.extensionUri = extensionUri;
+    this.onOpen = onOpen;
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -137,6 +139,14 @@ export class DashboardSidebar implements vscode.WebviewViewProvider {
     view.onDidDispose(() => {
       this.view = undefined;
     });
+    let wasVisible = false;
+    const reportVisibility = () => {
+      const visible = view.visible;
+      if (visible && !wasVisible) this.onOpen();
+      wasVisible = visible;
+    };
+    view.onDidChangeVisibility(reportVisibility);
+    reportVisibility();
     // Kick the host to start the server now that the user has revealed the
     // panel. extension.ts wires this to openDashboard(); the in-flight
     // coalescing on that side means clicking the icon repeatedly is safe.

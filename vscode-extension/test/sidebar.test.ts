@@ -4,10 +4,12 @@ import { renderHtml, escapeHtml, makeNonce, DashboardSidebar } from "../src/side
 // Minimal vscode mock so we can instantiate DashboardSidebar in node-only tests.
 vi.mock("vscode", () => ({}), { virtual: true });
 
-function makeFakeView() {
+function makeFakeView(visible = true) {
   let html = "";
   const disposeListeners: Array<() => void> = [];
+  const visibilityListeners: Array<() => void> = [];
   return {
+    get visible() { return visible; },
     webview: {
       get html() { return html; },
       set html(v: string) { html = v; },
@@ -16,6 +18,14 @@ function makeFakeView() {
     onDidDispose(listener: () => void) {
       disposeListeners.push(listener);
       return { dispose: () => {} };
+    },
+    onDidChangeVisibility(listener: () => void) {
+      visibilityListeners.push(listener);
+      return { dispose: () => {} };
+    },
+    _setVisible(value: boolean) {
+      visible = value;
+      visibilityListeners.forEach(listener => listener());
     },
     _triggerDispose() { disposeListeners.forEach((l) => l()); },
     _html: () => html,
@@ -175,4 +185,23 @@ describe("DashboardSidebar onShow auto-start", () => {
     sidebar.resolveWebviewView(fakeView2);
     expect(onShow).toHaveBeenCalledTimes(2);
   });
+});
+
+it("reports only transitions to visible, including the first reveal of a resolved hidden view", () => {
+  const onOpen = vi.fn();
+  const sidebar = new DashboardSidebar(undefined, undefined, onOpen);
+  const view = makeFakeView(false);
+  sidebar.resolveWebviewView(view as any);
+  expect(onOpen).not.toHaveBeenCalled();
+  view._setVisible(true);
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  view._setVisible(true);
+  sidebar.refresh();
+  sidebar.setStatus("Starting");
+  sidebar.setError("Unable to start");
+  sidebar.setUrl("http://127.0.0.1:8080/");
+  view._setVisible(false);
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  view._setVisible(true);
+  expect(onOpen).toHaveBeenCalledTimes(2);
 });

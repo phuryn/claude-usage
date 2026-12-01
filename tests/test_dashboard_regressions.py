@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -34,11 +34,15 @@ class TestDashboardScript(unittest.TestCase):
                            dashboard.HTML_TEMPLATE, re.S).group(1)
         harness = r"""
 const elements = {};
-const Chart = { defaults: { plugins: { tooltip: { callbacks: {} } } } };
+class Chart {
+  static defaults = { plugins: { tooltip: { callbacks: {} } } };
+  constructor(ctx, config) { this.config = config; }
+  destroy() {}
+}
 const window = { location: { search: '' }, matchMedia: () => ({ matches: false }) };
 const document = {
   addEventListener() {},
-  getElementById(id) { return elements[id] ||= {}; },
+  getElementById(id) { return elements[id] ||= { getContext() {} }; },
   querySelectorAll() { return []; },
   createElement() {
     return { get innerHTML() {
@@ -51,6 +55,125 @@ const document = {
                                 capture_output=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_cache_hit_rate_and_write_share_match_fixture_db(self):
+        opus, sonnet, local = "claude-opus-4-7", "claude-sonnet-4-6", "gemma"
+        fixture = [
+            # Day in April, model, uncached input, output, cache read, write, 1h write.
+            (7, opus, 500, 35, 40_000, 500, 0),
+            (11, opus, 250, 250, 97_000, 2_750, 1_000),
+            (11, opus, 7, 0, 0, 3, 0),  # Tiny miss must barely move the rate.
+            (12, sonnet, 12, 0, 130, 25, 10),
+            (13, opus, 0, 50, 0, 0, 0),  # Output only leaves a gap.
+            (14, local, 1, 0, 90, 9, 3),  # Counts toward hit rate, not billed.
+            (14, opus, 0, 0, 0, 0, 0),
+            (15, opus, 800, 150, 98_200, 1_000, 1_000),
+            (16, opus, 700, 50, 98_000, 1_300, 500),
+        ]
+        with tempfile.TemporaryDirectory() as work:
+            projects = Path(work) / "projects"
+            projects.mkdir()
+            records = []
+            for idx, (day, model, inp, out, read, write, write_1h) in enumerate(fixture):
+                timestamp = datetime(2026, 4, day, 12).astimezone(timezone.utc).isoformat()
+                record = json.loads(_make_assistant_record(
+                    model=model, timestamp=timestamp, input_tokens=inp, output_tokens=out,
+                    cache_read=read, cache_creation=write, message_id=f"turn-{idx}"))
+                record["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": write_1h}
+                records.append(json.dumps(record))
+            (projects / "session.jsonl").write_text("\n".join(records) + "\n", encoding="utf-8")
+            db = Path(work) / "usage.db"
+            scanner.scan(projects_dirs=[projects], db_path=db, verbose=False)
+            data = dashboard.get_dashboard_data(db)
+            conn = scanner.get_db(db)
+            try:
+                turns = conn.execute("""
+                    SELECT timestamp, model, input_tokens, output_tokens, cache_read_tokens,
+                           cache_creation_tokens, cache_creation_1h_tokens FROM turns
+                """).fetchall()
+            finally:
+                conn.close()
+        data["generated_at"] = "2026-04-16 13:00:00"
+        cases = [
+            ("7d", [opus], 10, 16), ("month", [opus], 1, 30),
+            ("7d", [opus, sonnet, local], 10, 16), ("7d", [local], 10, 16),
+            ("today", [opus], 16, 16), ("all", [opus], 7, 16),
+            ("7d", [], 10, 16),
+        ]
+        filters = [(range_name, models) for range_name, models, _, _ in cases]
+        actual = self.run_script(f"rawData = {json.dumps(data)}; const filters = {json.dumps(filters)};" + r"""
+let cost, points;
+const actualCacheHitSeries = cacheHitSeries;
+cacheHitSeries = (...args) => { points = actualCacheHitSeries(...args); return points; };
+renderStats = totals => { cost = totals.cost; };
+renderDailyChart = renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+const results = filters.map(([range, models]) => {
+  selectedRange = range;
+  selectedModels = new Set(models);
+  applyFilter();
+  const config = charts.cache?.config;
+  const tooltip = config?.options.plugins.tooltip.callbacks.label({ dataIndex: points.findIndex(p => p.rate !== null) });
+  return {
+    points, cost,
+    hit: elements['cache-range-hit-rate'].textContent,
+    share: elements['cache-write-share'].textContent,
+    hidden: elements['cache-chart-wrap'].hidden,
+    values: config?.data.datasets[0].data,
+    labels: config?.data.labels,
+    spanGaps: config?.data.datasets[0].spanGaps,
+    axis: config ? [config.options.scales.y.min, config.options.scales.y.max] : null,
+    tooltip,
+  };
+});
+console.log(JSON.stringify(results));
+""")
+        for result, (range_name, models, first_day, last_day) in zip(actual, cases):
+            with self.subTest(range=range_name, models=models):
+                start = date(2026, 4, first_day)
+                days = [start + timedelta(days=n) for n in range(last_day - first_day + 1)]
+                buckets = {day: [] for day in days}
+                for stamp, model, *counts in turns:
+                    day = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date()
+                    if day in buckets and model in models:
+                        buckets[day].append((model, *counts))
+
+                tokens = reads = write_cost = total_cost = 0
+                self.assertEqual(len(result["points"]), len(days))
+                for point, (day, rows) in zip(result["points"], buckets.items()):
+                    day_tokens = sum(inp + read + write for _, inp, _, read, write, _ in rows)
+                    day_reads = sum(row[3] for row in rows)
+                    day_write_cost = sum(cli.calc_cost(model, 0, 0, 0, write, write_1h)
+                                         for model, _, _, _, write, write_1h in rows)
+                    day_rate = 100 * day_reads / day_tokens if day_tokens else None
+                    self.assertEqual(point["day"], day.isoformat())
+                    self.assertEqual(point["tokens"], day_tokens)
+                    self.assertAlmostEqual(point["writeCost"], day_write_cost)
+                    if day_rate is None:
+                        self.assertIsNone(point["rate"])
+                    else:
+                        self.assertAlmostEqual(point["rate"], day_rate)
+                    tokens += day_tokens
+                    reads += day_reads
+                    write_cost += day_write_cost
+                    total_cost += sum(cli.calc_cost(*row) for row in rows)
+
+                self.assertAlmostEqual(result["cost"], total_cost)
+                self.assertLessEqual(write_cost, total_cost)
+                self.assertEqual(result["hit"], f"{100 * reads / tokens:.1f}%" if tokens else "—")
+                self.assertEqual(result["share"], f"{100 * write_cost / total_cost:.1f}%" if total_cost else "—")
+                self.assertEqual(result["hidden"], len(days) == 1 or tokens == 0)
+                if not result["hidden"]:
+                    self.assertEqual(result["values"], [p["rate"] for p in result["points"]])
+                    self.assertEqual(result["labels"], [day.isoformat() for day in days])
+                    self.assertFalse(result["spanGaps"])
+                    low, high = result["axis"]
+                    self.assertGreaterEqual(high - low, 5)
+                    self.assertLessEqual(high, 100)
+                    self.assertGreaterEqual(low, 0)
+                    self.assertEqual(len(result["tooltip"]), 3)
+                    self.assertTrue(result["tooltip"][0].startswith(" Hit rate: "))
+                    self.assertTrue(result["tooltip"][1].startswith(" Prompt tokens: "))
+                    self.assertTrue(result["tooltip"][2].startswith(" Cache-write cost: $"))
 
     def test_tables_and_exports_use_same_filtered_usage_as_estimated_cost(self):
         with tempfile.TemporaryDirectory() as work:
