@@ -1,0 +1,23 @@
+# Rejected review findings
+
+Findings from independent review rounds and audits that are real in code but too rare, or too contrived, to fix. Each was triaged by harm, who hits it and how often, and whether it crosses a line (lost or wrong cost data shown silently, private data leaving the machine, code reaching users). When a later review reports one of these cases again, match it against this file instead of fixing it. New evidence that people actually hit one (an issue, a report) reopens it.
+
+Rounds are numbered in one sequence per repository; "Audit" is the 2026-12-01 static security audit.
+
+| Round | Finding | Why it is not fixed | Rejected |
+| --- | --- | --- | --- |
+| 001 #1 | After an upgrade, a CLI report run before the first scan prices old 1-hour cache writes at the 5-minute rate. | Once per upgrade, and the first scan corrects it; the dashboard and extension scan at start. | 2026-12-01 |
+| 001 #3 | If the first scan after upgrading points `--projects-dir` elsewhere, history in the default folder keeps the old 1-hour pricing and unnamed dispatches. | Needs two uncommon conditions at once; the extension never passes `--projects-dir`. | 2026-12-01 |
+| 001 #4, 002 #3, 003 #2, 004 | A record that an older release's scan caught mid-write keeps its partial counts, or stays skipped behind a saved cursor. | Only state an old release wrote at the instant of a write; current releases stop at an unterminated line. | 2026-12-01 |
+| 001 #10, 002 #6 | Top Subagent Dispatches prices a dispatch that switched models at one model's rate. | A model switch mid-dispatch is rare; totals and every other view price per turn. | 2026-12-01 |
+| 002 #2 | A bookmarked past-month view opened during a long first scan shows the first snapshot until reload. | Needs a past-range bookmark and a long first scan of unscanned history; a reload fixes it. | 2026-12-01 |
+| 002 #7 | A CLI scan and a dashboard scan running at the same moment can double-count turns that lack message ids. | Claude Code always writes message ids, and the two scans must overlap. | 2026-12-01 |
+| 002 #9 | The Open VSX publish script fails on Windows when the `.vsix` path contains spaces. | Maintainer only; it fails loudly, and the documented download path has none. | 2026-12-01 |
+| Audit A7 | CSV cells starting with `=` can become formulas in a spreadsheet. | Needs crafted text in the user's own transcripts, an export, and clicking through the spreadsheet's warning. | 2026-12-01 |
+| Audit A8 | A model or agent label equal to a JavaScript built-in name (`constructor`) drops out of a table. | No real model id has such a name. | 2026-12-01 |
+| Audit A12 | Another local process can take the extension's port during startup. | Needs hostile software already running on the machine. | 2026-12-01 |
+| 008 #4 | A subagent dispatch that runs across midnight is filtered by its start day. | Rare; the dispatch still counts once, on one day. | 2026-12-01 |
+| 008 #5 | Timestamps carrying an explicit offset instead of `Z` land in the wrong hour in the hourly chart's UTC mode. | Claude Code always writes `Z`; only hand-made sources differ. | 2026-12-01 |
+| 009 #2 | `cli.py stats` averages per active day, not per calendar day. | A long-standing definition, not a defect; changing it would be a design change. | 2026-12-01 |
+| 009 #3 | A corrupted `usage.db` leaves the VS Code sidebar on "Loading…" instead of the startup error with Retry. | Needs a damaged database; Retry never repaired one either. | 2026-12-01 |
+| 009 #4 | Editing the page `<title>` in a custom checkout makes the sidebar's readiness check fail. | Contrived; the check identifies the dashboard by that title on purpose. | 2026-12-01 |

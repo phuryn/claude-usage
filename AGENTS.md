@@ -8,6 +8,7 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 - **Backlog work fixes only what is clearly wrong.** No new capabilities and no opinionated add-ons on top of a fix. A feature or a design change waits for the maintainer (Paweł, 2026-12-01: "Only errors. I don't need any new capabilities. Only what's clearly wrong without opinionated add-ons").
 - **Codex builds and reviews, as the installed product-engineering skills say**: `agent-teams:delegation` for the build brief, and `ai-shipping:independent-review` for the review loop and its Triage. Nothing in this repo overrides them, `.claude/commands/triage.md` included: where it describes its own build or review steps, the skills win (Paweł, 2026-12-01: "Changes and reviews should be made by Codex, according to those skills. Your repo shouldn't override that behavior").
+- **Review findings too rare or contrived to fix are recorded in [docs/rejected.md](docs/rejected.md)** with their round and reason. When a later review reports the same case, match it against that file instead of fixing it (Paweł, 2026-12-01: "Exotic lows can go to rejected.md").
 
 ## Project shape
 
