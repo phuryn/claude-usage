@@ -999,7 +999,8 @@ function getRangeBounds(range, today = new Date()) {
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
   const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
-  return { start: iso(start), end: iso(today) };
+  // Server-local usage can already be on the next day in the browser's evening.
+  return { start: iso(start), end: null };
 }
 
 function readURLRange() {

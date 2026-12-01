@@ -134,7 +134,38 @@ console.log(JSON.stringify([tzDisplayName('local'), tzDisplayName('utc')]));
 """)
         self.assertEqual(labels, ["Server local", "UTC"])
 
-    def test_rolling_ranges_end_today_and_span_the_named_local_days(self):
+    def test_rolling_ranges_include_usage_from_a_server_day_ahead(self):
+        actual = self.run_script(r"""
+process.env.TZ = 'America/Los_Angeles';
+const RealDate = Date;
+const now = new RealDate('2026-03-10T00:00:00Z'); // March 9, 5 p.m. in the browser.
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now])); }
+};
+const model = 'claude-sonnet-5';
+const serverDay = now.toISOString().slice(0, 10);
+const daily = ['2025-12-09', serverDay].map(day => ({
+  day, model, input: 1000000, output: 0, cache_read: 0, cache_creation: 0, turns: 1,
+}));
+rawData = { daily_by_model: daily, sessions_all: [] };
+selectedModels = new Set([model]);
+let cost, days;
+renderStats = totals => { cost = totals.cost; };
+renderDailyChart = rows => { days = rows.map(row => row.day); };
+renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+const results = ['7d', '30d', '90d'].map(range => {
+  selectedRange = range;
+  applyFilter();
+  return { cost, days, refresh: rangeIncludesToday(range) };
+});
+console.log(JSON.stringify({ today: localISODate(now), results }));
+""")
+        self.assertEqual(actual, {
+            "today": "2026-03-09",
+            "results": [{"cost": 2, "days": ["2026-03-10"], "refresh": True}] * 3,
+        })
+
+    def test_rolling_ranges_use_named_local_start_dates_and_an_open_end(self):
         bounds = self.run_script(r"""
 process.env.TZ = 'America/Los_Angeles';
 const RealDate = Date;
@@ -145,9 +176,9 @@ globalThis.Date = class extends RealDate {
 console.log(JSON.stringify(['7d', '30d', '90d'].map(range => getRangeBounds(range))));
 """)
         self.assertEqual(bounds, [
-            {"start": "2026-03-03", "end": "2026-03-09"},
-            {"start": "2026-02-08", "end": "2026-03-09"},
-            {"start": "2025-12-10", "end": "2026-03-09"},
+            {"start": "2026-03-03", "end": None},
+            {"start": "2026-02-08", "end": None},
+            {"start": "2025-12-10", "end": None},
         ])
 
     def test_rolling_range_keeps_first_day_across_late_evening_dst_jump(self):
@@ -160,7 +191,7 @@ globalThis.Date = class extends RealDate {
 };
 console.log(JSON.stringify(getRangeBounds('7d')));
 """)
-        self.assertEqual(bounds, {"start": "2026-03-28", "end": "2026-04-03"})
+        self.assertEqual(bounds, {"start": "2026-03-28", "end": None})
 
     def test_rolling_range_auto_refresh_at_midnight_uses_one_clock_read(self):
         result = self.run_script(r"""
@@ -175,9 +206,9 @@ selectedRange = '7d';
 const intervals = [];
 global.setInterval = (_, delay) => intervals.push(delay);
 scheduleAutoRefresh();
-console.log(JSON.stringify(intervals));
+console.log(JSON.stringify({ intervals, nowReads }));
 """)
-        self.assertEqual(result, [30000])
+        self.assertEqual(result, {"intervals": [30000], "nowReads": 1})
 
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""

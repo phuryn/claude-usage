@@ -5,7 +5,7 @@
 ### Dashboard / CLI
 
 - Grouped usage and applied date filters by local calendar day, including across daylight-saving changes.
-- Fixed the rolling ranges and the CLI's 30-day average to cover exactly the named number of local calendar days ending today.
+- Fixed the local start dates for rolling dashboard ranges and kept usage visible when the server date is ahead of the browser. Limited the CLI's 30-day average to the 30 local calendar days ending today.
 
 ### VS Code extension
 
