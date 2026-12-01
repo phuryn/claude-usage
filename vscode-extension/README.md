@@ -44,7 +44,7 @@ code --install-extension claude-usage-phuryn-<version>.vsix
 
 ### Build and install from source
 
-Clone the repo and run the install script for your platform. Each script **builds** the `.vsix` (`npm install` + `vsce package`) and then installs it via `code --install-extension` — you don't need an existing `.vsix`, the script produces one.
+Use Node.js 22 or newer to build from source. Clone the repo and run the install script for your platform. On each build, the script runs `npm ci` to install the locked dependencies, builds a `.vsix` with `npm run package`, and installs it via `code --install-extension`. To install a prebuilt `.vsix` with a script, pass its path as the first argument.
 
 **macOS / Linux / WSL** (bash):
 

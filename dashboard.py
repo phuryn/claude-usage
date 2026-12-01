@@ -1983,7 +1983,10 @@ async function triggerRescan() {
 let lastLoad = 0;
 let appliedLoad = 0;
 let rangeLoad = 0;
+let loadRetryTimer = null;
 async function loadData(forRange = false) {
+  clearTimeout(loadRetryTimer);
+  loadRetryTimer = null;
   const load = ++lastLoad;
   if (forRange) rangeLoad = load;
   try {
@@ -1995,6 +1998,8 @@ async function loadData(forRange = false) {
     if (d.error || !d.generated_at) {
       throw new Error(d.error || 'Waiting for server time');
     }
+    clearTimeout(loadRetryTimer);
+    loadRetryTimer = null;
     const isFirstLoad = rawData === null;
     rawData = d;
     appliedLoad = load;
@@ -2018,14 +2023,12 @@ async function loadData(forRange = false) {
     applyFilter();
   } catch(e) {
     if (load !== lastLoad) return;
-    const retrying = rawData === null || rangeIncludesToday(selectedRange);
+    const needsSnapshot = rawData === null || appliedLoad < rangeLoad;
+    const retrying = needsSnapshot || rangeIncludesToday(selectedRange);
     const meta = document.getElementById('meta');
     if (meta) meta.innerHTML = esc(e.message) + (retrying ? ' — retrying…' : '');
-    // The first scan may still be creating the database. A new request can
-    // take over before this retry fires.
-    if (rawData === null) setTimeout(() => {
-      if (load === lastLoad) return loadData();
-    }, 3000);
+    // A selected range still needs its first snapshot, even when it never polls.
+    if (needsSnapshot) loadRetryTimer = setTimeout(loadData, 3000);
   }
 }
 

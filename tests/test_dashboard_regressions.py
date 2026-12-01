@@ -348,6 +348,74 @@ updateURL = () => {};
             "stopped": True,
         })
 
+    def test_failed_previous_month_load_retries_until_the_range_renders(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [], delays = [], requests = [];
+let failures = 0;
+let retry;
+global.setTimeout = (callback, delay) => { retry = callback; delays.push(delay); return 1; };
+global.clearTimeout = () => { retry = undefined; };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = async (url, options) => {
+  requests.push([url, options?.method || 'GET']);
+  if (failures-- > 0) throw new TypeError('Failed to fetch');
+  return { json: async () => ({ all_models: [], generated_at: '2026-04-04 00:00:00' }) };
+};
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  failures = 2;
+  await setRange('prev-month');
+  const firstError = elements.meta.innerHTML;
+  if (retry) await retry();
+  const retryError = elements.meta.innerHTML;
+  if (retry) await retry();
+  console.log(JSON.stringify({ renders, delays, requests, firstError, retryError,
+    loaded: elements.meta.innerHTML, stopped: autoRefreshTimer === null, pending: !!retry }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-04-04", "end": "2026-04-04"},
+                        {"start": "2026-03-01", "end": "2026-03-31"}],
+            "delays": [3000, 3000],
+            "requests": [["/api/data", "GET"]] * 4,
+            "firstError": "Failed to fetch — retrying…",
+            "retryError": "Failed to fetch — retrying…",
+            "loaded": "Updated: 2026-04-04 00:00:00",
+            "stopped": True,
+            "pending": False,
+        })
+
+    def test_new_range_cancels_failed_selection_retry(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [];
+let retry, loads = 0;
+global.setTimeout = (callback) => { retry = callback; return 1; };
+global.clearTimeout = () => { retry = undefined; };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = async () => {
+  const data = ++loads === 2 ? { error: 'Server unavailable' } :
+    { all_models: [], generated_at: '2026-04-04 00:00:00' };
+  return { json: async () => data };
+};
+applyFilter = () => { renders.push(selectedRange); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  await setRange('prev-month');
+  const wasRetrying = !!retry;
+  await setRange('7d');
+  console.log(JSON.stringify({ renders, loads, wasRetrying, pending: !!retry }));
+})();
+""")
+        self.assertEqual(actual, {"renders": ["today", "7d"], "loads": 3,
+                                  "wasRetrying": True, "pending": False})
+
     def test_first_load_waits_for_server_time_without_rendering_or_rescanning(self):
         actual = self.run_script(r"""
 selectedRange = 'today';
