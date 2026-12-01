@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.7.0 — TBD
+## v1.7.0 — 2026-12-01
 
 ### Scanner
 
