@@ -142,13 +142,42 @@ const today = new RealDate(2026, 2, 9, 0, 15);
 globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [today])); }
 };
-console.log(JSON.stringify(['7d', '30d', '90d'].map(getRangeBounds)));
+console.log(JSON.stringify(['7d', '30d', '90d'].map(range => getRangeBounds(range))));
 """)
         self.assertEqual(bounds, [
             {"start": "2026-03-03", "end": "2026-03-09"},
             {"start": "2026-02-08", "end": "2026-03-09"},
             {"start": "2025-12-10", "end": "2026-03-09"},
         ])
+
+    def test_rolling_range_keeps_first_day_across_late_evening_dst_jump(self):
+        bounds = self.run_script(r"""
+process.env.TZ = 'America/Nuuk';
+const RealDate = Date;
+const today = new RealDate(2026, 3, 3, 23, 30);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [today])); }
+};
+console.log(JSON.stringify(getRangeBounds('7d')));
+""")
+        self.assertEqual(bounds, {"start": "2026-03-28", "end": "2026-04-03"})
+
+    def test_rolling_range_auto_refresh_at_midnight_uses_one_clock_read(self):
+        result = self.run_script(r"""
+const RealDate = Date;
+let nowReads = 0;
+const before = new RealDate(2026, 3, 3, 23, 59, 59, 999);
+const after = new RealDate(2026, 3, 4, 0, 0, 0, 0);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [nowReads++ === 0 ? before : after])); }
+};
+selectedRange = '7d';
+const intervals = [];
+global.setInterval = (_, delay) => intervals.push(delay);
+scheduleAutoRefresh();
+console.log(JSON.stringify(intervals));
+""")
+        self.assertEqual(result, [30000])
 
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""

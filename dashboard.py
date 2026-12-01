@@ -965,16 +965,16 @@ function localISODate(d) {
 
 function rangeIncludesToday(range) {
   if (range === 'all') return true;
-  const { start, end } = getRangeBounds(range);
-  const today = localISODate(new Date());
-  if (start && today < start) return false;
-  if (end && today > end) return false;
+  const today = new Date();
+  const { start, end } = getRangeBounds(range, today);
+  const day = localISODate(today);
+  if (start && day < start) return false;
+  if (end && day > end) return false;
   return true;
 }
 
-function getRangeBounds(range) {
+function getRangeBounds(range, today = new Date()) {
   if (range === 'all') return { start: null, end: null };
-  const today = new Date();
   const iso = localISODate;
   if (range === 'today') {
     const t = iso(today);
@@ -998,8 +998,7 @@ function getRangeBounds(range) {
     return { start: iso(start), end: iso(end) };
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-  const start = new Date(today);
-  start.setDate(today.getDate() - (days - 1));
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
   return { start: iso(start), end: iso(today) };
 }
 
