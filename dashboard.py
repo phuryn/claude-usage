@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from pathlib import Path
 from datetime import datetime
 
-from scanner import VERSION, init_db
+from scanner import VERSION, init_db, local_timestamp_sql
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
@@ -59,73 +59,51 @@ def get_dashboard_data(db_path=DB_PATH):
     """).fetchall()
     all_models = [r["model"] for r in model_rows]
 
-    # ── Daily per-model, ALL history (client filters by range) ────────────────
-    daily_rows = conn.execute("""
-        SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(NULLIF(model, ''), 'unknown') as model,
-            SUM(input_tokens)          as input,
-            SUM(output_tokens)         as output,
-            SUM(cache_read_tokens)     as cache_read,
-            SUM(cache_creation_tokens) as cache_creation,
-            SUM(cache_creation_1h_tokens) as cache_creation_1h,
-            COUNT(*)                   as turns
-        FROM turns
-        GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown')
-        ORDER BY day, model
-    """).fetchall()
+    local_day = local_timestamp_sql("timestamp")
 
-    daily_by_model = [{
-        "day":            r["day"],
-        "model":          r["model"],
-        "input":          r["input"] or 0,
-        "output":         r["output"] or 0,
-        "cache_read":     r["cache_read"] or 0,
-        "cache_creation": r["cache_creation"] or 0,
-        "cache_creation_1h": r["cache_creation_1h"] or 0,
-        "turns":          r["turns"] or 0,
-    } for r in daily_rows]
-
-    # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
-    # Timestamps are ISO8601 UTC (e.g. "2026-04-08T09:30:00Z"); chars 12-13 = hour.
-    hourly_rows = conn.execute("""
+    # ── Hourly per-day per-model ────────────────────────────────────────────
+    # Keep both hours so the toggle respects each timestamp's offset.
+    hourly_rows = conn.execute(f"""
         SELECT
-            substr(timestamp, 1, 10)                  as day,
+            {local_timestamp_sql("timestamp", "%Y-%m-%dT%H")} as local_bucket,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
             SUM(output_tokens)                        as output,
             COUNT(*)                                  as turns
         FROM turns
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
-        GROUP BY day, hour, COALESCE(NULLIF(model, ''), 'unknown')
-        ORDER BY day, hour, model
+        GROUP BY local_bucket, hour, COALESCE(NULLIF(model, ''), 'unknown')
+        ORDER BY local_bucket, hour, model
     """).fetchall()
 
+    # Validate grouped rows here to avoid a second SQL time conversion per turn.
     hourly_by_model = [{
-        "day":    r["day"],
-        "hour":   r["hour"] if r["hour"] is not None else 0,
+        "day":    r["local_bucket"][:10],
+        "hour":   r["hour"],
+        "local_hour": int(r["local_bucket"][11:]),
         "model":  r["model"],
         "output": r["output"] or 0,
         "turns":  r["turns"] or 0,
-    } for r in hourly_rows]
+    } for r in hourly_rows if r["local_bucket"] is not None and 0 <= r["hour"] < 24]
 
     # ── All sessions (client filters by range and model) ──────────────────────
-    session_rows = conn.execute("""
+    session_rows = conn.execute(f"""
         SELECT
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
             total_cache_read, total_cache_creation, total_cache_creation_1h,
-            model, turn_count, git_branch, topic
+            model, turn_count, git_branch, topic,
+            {local_timestamp_sql("last_timestamp", "%Y-%m-%d %H:%M")} as last_local
         FROM sessions
         ORDER BY last_timestamp DESC
     """).fetchall()
 
-    # Use the same days and model ids as daily_by_model, so filtering sessions
-    # and pricing their turns preserves the totals in the overview.
-    breakdown_rows = conn.execute("""
+    # Cards and session tables share the same day/model buckets and pricing.
+    # An empty day keeps undated usage in All Time without matching a range.
+    breakdown_rows = conn.execute(f"""
         SELECT
             session_id,
-            substr(timestamp, 1, 10) as day,
+            COALESCE({local_day}, '') as day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -139,14 +117,18 @@ def get_dashboard_data(db_path=DB_PATH):
 
     session_breakdown = {}
     session_daily = {}
+    daily_totals = {}
     for r in breakdown_rows:
-        session_id, model = r["session_id"], r["model"]
+        session_id, day, model = r["session_id"], r["day"], r["model"]
         by_model = session_breakdown.setdefault(session_id, {})
         model_totals = by_model.setdefault(model, {"model": model})
-        daily = {"day": r["day"], "model": model, "turns": r["turns"]}
+        daily = {"day": day, "model": model, "turns": r["turns"]}
+        day_totals = daily_totals.setdefault((day, model), {"day": day, "model": model, "turns": 0})
+        day_totals["turns"] += daily["turns"]
         for field in ("input", "output", "cache_read", "cache_creation", "cache_creation_1h"):
             daily[field] = r[field] or 0
             model_totals[field] = model_totals.get(field, 0) + daily[field]
+            day_totals[field] = day_totals.get(field, 0) + daily[field]
         session_daily.setdefault(session_id, []).append(daily)
 
     sessions_all = []
@@ -164,8 +146,9 @@ def get_dashboard_data(db_path=DB_PATH):
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
             "topic":         r["topic"] or "",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "last":          r["last_local"] or "",
+            "last_date":     (r["last_local"] or "")[:10],
+            "last_timestamp": r["last_timestamp"] or "",
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -190,7 +173,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     subagent_daily_rows = conn.execute(f"""
         SELECT
-            substr(t.timestamp, 1, 10)               as day,
+            COALESCE({local_timestamp_sql("t.timestamp")}, '') as day,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
             SUM(t.input_tokens)                      as input,
@@ -226,7 +209,7 @@ def get_dashboard_data(db_path=DB_PATH):
             t.agent_id                               as agent_id,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
-            MIN(t.timestamp)                         as start_ts,
+            {local_timestamp_sql("MIN(t.timestamp)", "%Y-%m-%d %H:%M")} as start_local,
             SUM(t.input_tokens)                      as input,
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
@@ -249,8 +232,8 @@ def get_dashboard_data(db_path=DB_PATH):
         "agent_id":       r["agent_id"],
         "agent_type":     r["agent_type"],
         "model":          r["model"],
-        "start":          (r["start_ts"] or "")[:16].replace("T", " "),
-        "start_date":     (r["start_ts"] or "")[:10],
+        "start":          r["start_local"] or "",
+        "start_date":     (r["start_local"] or "")[:10],
         "input":          r["input"] or 0,
         "output":         r["output"] or 0,
         "cache_read":     r["cache_read"] or 0,
@@ -266,7 +249,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     return {
         "all_models":      all_models,
-        "daily_by_model":  daily_by_model,
+        "daily_by_model":  [daily_totals[key] for key in sorted(daily_totals)],
         "hourly_by_model": hourly_by_model,
         "sessions_all":    sessions_all,
         "subagent_by_type": subagent_by_type,
@@ -740,8 +723,7 @@ let hourlyTZ = 'local';  // 'local' or 'utc'
 // 12–17 (matches PDT; during PST the window shifts by 1h — accepted simplification).
 const PEAK_HOURS_UTC = new Set([12, 13, 14, 15, 16, 17]);
 
-// Local-timezone offset in hours (signed). Fractional offsets (e.g. India UTC+5:30)
-// are rounded to the nearest hour for bucket alignment.
+// Current local offset, rounded to the nearest hour for the peak-hour shading.
 function localOffsetHours() {
   return Math.round(-new Date().getTimezoneOffset() / 60);
 }
@@ -750,12 +732,6 @@ function localOffsetHours() {
 function displayHourToUTC(displayHour, tzMode) {
   if (tzMode === 'utc') return displayHour;
   return ((displayHour - localOffsetHours()) % 24 + 24) % 24;
-}
-
-// Return the displayed-hour bucket for a UTC hour.
-function utcHourToDisplay(utcHour, tzMode) {
-  if (tzMode === 'utc') return utcHour;
-  return ((utcHour + localOffsetHours()) % 24 + 24) % 24;
 }
 
 function isPeakHour(displayHour, tzMode) {
@@ -767,12 +743,7 @@ function formatHourLabel(h) {
 }
 
 function tzDisplayName(tzMode) {
-  if (tzMode === 'utc') return 'UTC';
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-  } catch(e) {
-    return 'Local';
-  }
+  return tzMode === 'utc' ? 'UTC' : 'Server local';
 }
 
 // ── Pricing (Anthropic API, December 2026) ─────────────────────────────────
@@ -994,16 +965,16 @@ function localISODate(d) {
 
 function rangeIncludesToday(range) {
   if (range === 'all') return true;
-  const { start, end } = getRangeBounds(range);
-  const today = localISODate(new Date());
-  if (start && today < start) return false;
-  if (end && today > end) return false;
+  const today = new Date();
+  const { start, end } = getRangeBounds(range, today);
+  const day = localISODate(today);
+  if (start && day < start) return false;
+  if (end && day > end) return false;
   return true;
 }
 
-function getRangeBounds(range) {
+function getRangeBounds(range, today = new Date()) {
   if (range === 'all') return { start: null, end: null };
-  const today = new Date();
   const iso = localISODate;
   if (range === 'today') {
     const t = iso(today);
@@ -1027,9 +998,9 @@ function getRangeBounds(range) {
     return { start: iso(start), end: iso(end) };
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return { start: iso(d), end: null };
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
+  // Server-local usage can already be on the next day in the browser's evening.
+  return { start: iso(start), end: null };
 }
 
 function readURLRange() {
@@ -1258,6 +1229,10 @@ function sortSessions(sessions) {
     } else if (sessionSortCol === 'duration_min') {
       av = parseFloat(a.duration_min) || 0;
       bv = parseFloat(b.duration_min) || 0;
+    } else if (sessionSortCol === 'last') {
+      // Local wall times can repeat or go backwards when daylight saving ends.
+      av = a.last_timestamp;
+      bv = b.last_timestamp;
     } else {
       av = a[sessionSortCol] ?? 0;
       bv = b[sessionSortCol] ?? 0;
@@ -1365,10 +1340,8 @@ function applyFilter() {
       .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
   };
 
-  // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
-  const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  // Apply the same local-day range before choosing the local or UTC hour.
+  const hourlySrc = (rawData.hourly_by_model || []).filter(inRangeAndModel);
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Subagent breakdown by type (filtered by range + selected models)
@@ -1447,7 +1420,7 @@ function aggregateHourly(rows, tzMode) {
   for (let h = 0; h < 24; h++) byHour[h] = { turns: 0, output: 0 };
   const days = new Set();
   for (const r of rows) {
-    const displayHour = utcHourToDisplay(r.hour, tzMode);
+    const displayHour = tzMode === 'utc' ? r.hour : r.local_hour;
     byHour[displayHour].turns  += r.turns  || 0;
     byHour[displayHour].output += r.output || 0;
     if (r.day) days.add(r.day);

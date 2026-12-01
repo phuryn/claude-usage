@@ -4,7 +4,7 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cli
@@ -24,7 +24,7 @@ def _turn(message_id, inp, out, is_subagent, agent_id, ts):
 class TestCliSubagentLines(unittest.TestCase):
     def setUp(self):
         self.db_path = Path(tempfile.mkdtemp()) / "usage.db"
-        today_ts = date.today().isoformat() + "T10:00:00Z"
+        today_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
         conn = get_db(self.db_path)
         init_db(conn)
         upsert_sessions(conn, [{
@@ -71,7 +71,7 @@ class TestCliReadCommandsMigrateOldSchema(unittest.TestCase):
     def setUp(self):
         import sqlite3
         self.db_path = Path(tempfile.mkdtemp()) / "usage.db"
-        today_ts = date.today().isoformat() + "T10:00:00Z"
+        today_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
         # Pre-migration schema: turns has no is_subagent/agent_id, and there is
         # no `agents` table.
         conn = sqlite3.connect(self.db_path)

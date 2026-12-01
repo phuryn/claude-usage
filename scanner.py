@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 # runtime version has to live here as a constant. Keep this in lockstep with the
 # top CHANGELOG heading and vscode-extension/package.json (a parity test guards
 # all three; see tests/test_version.py).
-VERSION = "1.5.8"
+VERSION = "1.5.9"
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
@@ -45,6 +45,18 @@ def get_db(db_path=DB_PATH):
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def local_timestamp_sql(timestamp, pattern="%Y-%m-%d"):
+    """Build a local calendar expression for a stored ISO 8601 timestamp."""
+    # Strip fractional seconds before SQLite parses the instant. SQLite
+    # versions can round across midnight or across a DST offset change.
+    # Keep Z or the explicit offset following the fraction.
+    whole_second = (
+        f"CASE WHEN substr({timestamp}, 5, 1) = '-' THEN "
+        f"substr({timestamp}, 1, 19) || ltrim(substr({timestamp}, 20), '.0123456789') END"
+    )
+    return f"strftime('{pattern}', {whole_second}, 'localtime')"
 
 
 def init_db(conn):

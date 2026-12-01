@@ -87,9 +87,11 @@ Pricing is duplicated in two places that **must stay in sync**:
 
 ### Dashboard server
 
-`http.server.BaseHTTPRequestHandler`-based, two endpoints:
+`http.server.BaseHTTPRequestHandler` serves the dashboard page and two API endpoints. The VS Code extension identifies the server from the HTML at `/` before loading the sidebar.
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
 - `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
+
+Day buckets in the dashboard and CLI use the process's local time zone. The dashboard derives daily totals from the session/day/model rows so cards and tables share the same day keys. Hourly and subagent filters use those same local days. The hourly toggle chooses between each turn's local hour and UTC hour. Dashboard range bounds use the browser's calendar and assume it matches the server's.
 
 The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
 

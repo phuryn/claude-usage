@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -56,13 +57,15 @@ const document = {
             projects = Path(work) / "projects"
             projects.mkdir()
             opus = json.loads(_make_assistant_record(
-                model="claude-opus-4-7", timestamp="2026-04-08T10:00:00Z",
+                model="claude-opus-4-7",
+                timestamp=datetime(2026, 4, 8, 12).astimezone(timezone.utc).isoformat(),
                 input_tokens=0, output_tokens=0, cache_read=0,
                 cache_creation=500_000, message_id="opus"))
             opus["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": 500_000}
             opus["gitBranch"] = "main"
             sonnet = _make_assistant_record(
-                model="claude-sonnet-4-6", timestamp="2026-04-09T10:00:00Z",
+                model="claude-sonnet-4-6",
+                timestamp=datetime(2026, 4, 9, 12).astimezone(timezone.utc).isoformat(),
                 input_tokens=1_000_000, output_tokens=0, cache_read=0,
                 cache_creation=0, message_id="sonnet")
             (projects / "session.jsonl").write_text(json.dumps(opus) + "\n" + sonnet + "\n",
@@ -110,6 +113,102 @@ console.log(JSON.stringify(results));
                     self.assertEqual(rows[0][-1], f"{cost:.4f}")
                 for markup in result["tables"]:
                     self.assertRegex(markup, rf"\${cost}[.,]0000")
+
+    def test_hourly_toggle_uses_the_stored_hour_for_each_mode(self):
+        actual = self.run_script(r"""
+localOffsetHours = () => -8;
+const rows = [
+  { day: "2026-11-01", hour: 7, local_hour: 0, turns: 1 },
+  { day: "2026-11-01", hour: 8, local_hour: 1, turns: 1 },
+  { day: "2026-11-01", hour: 9, local_hour: 1, turns: 1 },
+];
+const counts = mode => aggregateHourly(rows, mode).hours
+  .filter(h => h.totalTurns).map(h => [h.hour, h.totalTurns]);
+console.log(JSON.stringify({ local: counts('local'), utc: counts('utc') }));
+""")
+        self.assertEqual(actual, {"local": [[0, 1], [1, 2]], "utc": [[7, 1], [8, 1], [9, 1]]})
+
+    def test_hourly_local_label_names_the_clock_used_for_buckets(self):
+        labels = self.run_script(r"""
+console.log(JSON.stringify([tzDisplayName('local'), tzDisplayName('utc')]));
+""")
+        self.assertEqual(labels, ["Server local", "UTC"])
+
+    def test_rolling_ranges_include_usage_from_a_server_day_ahead(self):
+        actual = self.run_script(r"""
+process.env.TZ = 'America/Los_Angeles';
+const RealDate = Date;
+const now = new RealDate('2026-03-10T00:00:00Z'); // March 9, 5 p.m. in the browser.
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now])); }
+};
+const model = 'claude-sonnet-5';
+const serverDay = now.toISOString().slice(0, 10);
+const daily = ['2025-12-09', serverDay].map(day => ({
+  day, model, input: 1000000, output: 0, cache_read: 0, cache_creation: 0, turns: 1,
+}));
+rawData = { daily_by_model: daily, sessions_all: [] };
+selectedModels = new Set([model]);
+let cost, days;
+renderStats = totals => { cost = totals.cost; };
+renderDailyChart = rows => { days = rows.map(row => row.day); };
+renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+const results = ['7d', '30d', '90d'].map(range => {
+  selectedRange = range;
+  applyFilter();
+  return { cost, days, refresh: rangeIncludesToday(range) };
+});
+console.log(JSON.stringify({ today: localISODate(now), results }));
+""")
+        self.assertEqual(actual, {
+            "today": "2026-03-09",
+            "results": [{"cost": 2, "days": ["2026-03-10"], "refresh": True}] * 3,
+        })
+
+    def test_rolling_ranges_use_named_local_start_dates_and_an_open_end(self):
+        bounds = self.run_script(r"""
+process.env.TZ = 'America/Los_Angeles';
+const RealDate = Date;
+const today = new RealDate(2026, 2, 9, 0, 15);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [today])); }
+};
+console.log(JSON.stringify(['7d', '30d', '90d'].map(range => getRangeBounds(range))));
+""")
+        self.assertEqual(bounds, [
+            {"start": "2026-03-03", "end": None},
+            {"start": "2026-02-08", "end": None},
+            {"start": "2025-12-10", "end": None},
+        ])
+
+    def test_rolling_range_keeps_first_day_across_late_evening_dst_jump(self):
+        bounds = self.run_script(r"""
+process.env.TZ = 'America/Nuuk';
+const RealDate = Date;
+const today = new RealDate(2026, 3, 3, 23, 30);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [today])); }
+};
+console.log(JSON.stringify(getRangeBounds('7d')));
+""")
+        self.assertEqual(bounds, {"start": "2026-03-28", "end": None})
+
+    def test_rolling_range_auto_refresh_at_midnight_uses_one_clock_read(self):
+        result = self.run_script(r"""
+const RealDate = Date;
+let nowReads = 0;
+const before = new RealDate(2026, 3, 3, 23, 59, 59, 999);
+const after = new RealDate(2026, 3, 4, 0, 0, 0, 0);
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [nowReads++ === 0 ? before : after])); }
+};
+selectedRange = '7d';
+const intervals = [];
+global.setInterval = (_, delay) => intervals.push(delay);
+scheduleAutoRefresh();
+console.log(JSON.stringify({ intervals, nowReads }));
+""")
+        self.assertEqual(result, {"intervals": [30000], "nowReads": 1})
 
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""
@@ -240,6 +339,14 @@ class TestDashboardRequests(unittest.TestCase):
         ):
             with self.subTest(method=method, headers=headers):
                 self.assertEqual(self.request(method, path, headers)[0], expected)
+
+    def test_dashboard_identity_page_does_not_read_the_snapshot(self):
+        with mock.patch.object(dashboard, "get_dashboard_data") as snapshot:
+            status, body = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<title>Claude Code Usage Dashboard</title>", body)
+        self.assertIn(b"fetch('/api/data')", body)
+        snapshot.assert_not_called()
 
     def test_wildcard_bind_accepts_lan_hostname(self):
         with dashboard.ThreadingHTTPServer(("0.0.0.0", 0), dashboard.DashboardHandler) as server:

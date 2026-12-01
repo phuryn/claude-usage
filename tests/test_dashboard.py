@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 from scanner import get_db, init_db, upsert_sessions, insert_turns
@@ -123,7 +124,11 @@ class TestGetDashboardData(unittest.TestCase):
         rows = data["hourly_by_model"]
         self.assertTrue(all("day" in r and "model" in r for r in rows))
         self.assertTrue(all(r["model"] == "claude-sonnet-4-6" for r in rows))
-        self.assertTrue(all(r["day"] == "2026-04-08" for r in rows))
+        expected = {
+            hour: datetime.fromisoformat(stamp).astimezone().date().isoformat()
+            for hour, stamp in [(9, "2026-04-08T09:30:00+00:00"), (14, "2026-04-08T14:15:00+00:00")]
+        }
+        self.assertEqual({r["hour"]: r["day"] for r in rows}, expected)
 
 
 class TestSessionCache1h(unittest.TestCase):
@@ -287,7 +292,7 @@ class TestMixedNullAndEmptyModel(unittest.TestCase):
             INSERT INTO turns (session_id, timestamp, model, input_tokens,
                 output_tokens, cache_read_tokens, cache_creation_tokens,
                 tool_name, cwd)
-            VALUES ('sess-mix', '2026-04-08T09:30:00Z', NULL, 100, 50, 0, 0, NULL, '/tmp')
+            VALUES ('sess-mix', '2026-04-08T09:00:00Z', NULL, 100, 50, 0, 0, NULL, '/tmp')
         """)
         conn.commit()
         conn.close()

@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.5.9 — 2026-12-01
+
+### Dashboard / CLI
+
+- Grouped usage and applied date filters by local calendar day, including across daylight-saving changes.
+- Fixed the local start dates for rolling dashboard ranges and kept usage visible when the server date is ahead of the browser. Limited the CLI's 30-day average to the 30 local calendar days ending today.
+
+### VS Code extension
+
+- Fixed sidebar startup on large histories by checking readiness through the dashboard page.
+
 ## v1.5.8 — 2026-12-01
 
 ### Dashboard
