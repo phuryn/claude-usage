@@ -1,4 +1,4 @@
-# Claude Code Usage — VS Code extension
+# Claude Code & Codex Usage — VS Code extension
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE.txt)
 

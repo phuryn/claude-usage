@@ -1,6 +1,6 @@
 {
   "name": "claude-usage-phuryn",
-  "displayName": "Claude Code Usage by Paweł Huryn",
+  "displayName": "Claude Code & Codex Usage by Paweł Huryn",
   "description": "See Claude Code and Codex token counts, estimated costs, sessions, and projects inside VS Code. Usage data stays on your machine.",
   "version": "1.7.1",
   "publisher": "PawelHuryn",
