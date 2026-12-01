@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.1 — 2026-12-01
+
+### Project / docs
+
+- Replaced the README and Marketplace screenshots with the v1.7.0 dashboard, showing Claude Code and Codex usage together.
+- Described the Tool filter in the extension's README and added `codex` and `openai` to its Marketplace keywords.
+- Renamed the extension's Marketplace display name to "Claude Code & Codex Usage by Paweł Huryn". The extension id is unchanged, so installs update in place.
+
 ## v1.7.0 — 2026-12-01
 
 ### Scanner
