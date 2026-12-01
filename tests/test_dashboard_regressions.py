@@ -137,7 +137,7 @@ console.log(JSON.stringify(outcomes));
                 self.assertEqual(result["stats"]["turns"], turns)
                 self.assertEqual(result["hours"], turns)
                 self.assertEqual((result["hit"], result["writeShare"]), (hit, share))
-                self.assertEqual(result["peakHidden"], i != 1)
+                self.assertEqual(result["peakHidden"], i >= 2)
                 self.assertEqual(result["noteHidden"], [i < 2] * 3)
                 self.assertEqual(result["unpriced"], i in (0, 2, 4))
                 for name, export in result["exports"].items():
@@ -265,6 +265,35 @@ console.log(JSON.stringify(results));
                     self.assertTrue(result["tooltip"][1].startswith(" Prompt tokens: "))
                     self.assertTrue(result["tooltip"][2].startswith(" Cache-write cost: $"))
 
+    def test_cache_hit_rate_axis_fits_data_with_whole_percentage_ticks(self):
+        actual = self.run_script(r"""
+const inspect = rates => {
+  const { min, max, ticks } = cacheRateAxis(rates.map(rate => ({rate})));
+  return { min, max, precision: ticks?.precision, limit: ticks?.maxTicksLimit,
+    autoStep: ticks?.stepSize === undefined, label: ticks?.callback(25) };
+};
+const fitted = [];
+for (let spread = 5; spread <= 100; spread++) {
+  const low = (100 - spread) / 3;
+  const high = low + spread;
+  fitted.push({ low, high, ...inspect([low, null, high]) });
+}
+console.log(JSON.stringify({ fitted, tight: [[0, 0.1], [51.1, 51.2], [99.9, 100]].map(inspect) }));
+""")
+        for axis in actual["fitted"] + actual["tight"]:
+            self.assertEqual(axis["precision"], 0)
+            self.assertEqual(axis["limit"], 6)
+            self.assertTrue(axis["autoStep"])
+            self.assertEqual(axis["label"], "25%")
+        for axis in actual["fitted"]:
+            self.assertLessEqual(axis["min"], axis["low"])
+            self.assertGreaterEqual(axis["max"], axis["high"])
+            self.assertGreaterEqual(axis["min"], 0)
+            self.assertLessEqual(axis["max"], 100)
+            self.assertGreaterEqual(axis["max"] - axis["min"], 5)
+        self.assertEqual([(a["min"], a["max"]) for a in actual["tight"]],
+                         [(0, 5), (48, 53), (95, 100)])
+
     def test_tables_and_exports_use_same_filtered_usage_as_estimated_cost(self):
         with tempfile.TemporaryDirectory() as work:
             projects = Path(work) / "projects"
@@ -360,6 +389,34 @@ console.log(JSON.stringify({ east, west, legacy: shaded('local'), utc: shaded('u
 """)
         self.assertEqual(peaks, {"east": list(range(18, 24)), "west": list(range(9, 15)),
                                  "legacy": [], "utc": list(range(12, 18))})
+
+    def test_hourly_peak_tooltip_splits_averages_by_tool_in_all_view(self):
+        actual = self.run_script(r"""
+hourlyTZ = 'utc';
+const rows = [
+  { day: '2026-04-08', hour: 12, source: 'claude', turns: 2, output: 100 },
+  { day: '2026-04-08', hour: 12, source: 'codex', turns: 1, output: 300 },
+  { day: '2026-04-09', hour: 12, source: 'codex', turns: 3, output: 500 },
+  { day: '2026-04-09', hour: 11, source: 'codex', turns: 2, output: 180 },
+];
+const agg = aggregateHourly(rows, 'utc');
+renderHourlyChart(agg, true);
+const config = charts.hourly.config;
+const tooltip = config.options.plugins.tooltip.callbacks;
+const [turns, output] = config.data.datasets;
+const render = (dataset, hour) => tooltip.label({ dataset, dataIndex: hour, parsed: { y: dataset.data[hour] } });
+console.log(JSON.stringify({
+  peakTurns: render(turns, 12), peakOutput: render(output, 12), offPeak: render(turns, 11),
+  emptySplit: render(output, 13), chartTotals: [turns.data[12], output.data[12]],
+}));
+""")
+        self.assertEqual(actual["peakTurns"],
+                         [" Avg turns: 3.00", "   Claude Code: 1.00", "   Codex: 2.00"])
+        self.assertEqual(actual["peakOutput"],
+                         [" Avg output: 450", "   Claude Code: 50", "   Codex: 400"])
+        self.assertEqual(actual["offPeak"], " Avg turns: 1.00")
+        self.assertEqual(actual["emptySplit"], [" Avg output: 0", "   Claude Code: 0", "   Codex: 0"])
+        self.assertEqual(actual["chartTotals"], [3, 450])
 
     def test_calendar_ranges_use_server_day_with_browser_on_either_side_of_midnight(self):
         actual = self.run_script(r"""

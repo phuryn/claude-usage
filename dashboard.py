@@ -426,6 +426,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tz-btn:hover { background: var(--raised); color: var(--text); }
   .tz-btn.active { background: var(--selected); color: var(--text); }
   .peak-legend { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+  .peak-legend:has(#peak-legend-scope:not([hidden])) { color: var(--detail); }
   .peak-swatch { width: 10px; height: 10px; background: var(--red); border-radius: 2px; display: inline-block; }
 
   table { width: 100%; border-collapse: collapse; }
@@ -520,7 +521,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <header>
   <div class="header-title">
     <span class="header-icon" role="img" aria-label="Claude Usage"></span>
-    <h1 id="dashboard-heading">Claude Code Usage</h1>
+    <h1>Claude Code Usage</h1>
   </div>
   <div class="meta" id="meta">Loading...</div>
   <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new usage since the last update. Adds new turns without affecting existing history.">&#x21bb; Rescan</button>
@@ -624,8 +625,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="chart-header">
         <h2><span class="card-caret">&#9656;</span><span id="hourly-chart-title">Average Hourly Distribution</span></h2>
         <div class="chart-header-right">
-          <span class="peak-legend" id="peak-legend" title="Mon–Fri 05:00–11:00 PT — Anthropic peak-hour throttling window"><span class="peak-swatch"></span>Peak hours (PT)</span>
-          <span class="source-note" id="peak-source-note" hidden>Anthropic peak hours apply to Claude Code.</span>
+          <span class="peak-legend" id="peak-legend" title="Mon–Fri 05:00–11:00 PT — Anthropic peak-hour throttling window"><span class="peak-swatch"></span><span>Peak hours (PT)<span id="peak-legend-scope" hidden> · Claude Code only</span></span></span>
+          <span class="source-note" id="peak-source-note" hidden>Anthropic peak hours apply to Claude Code only.</span>
           <span class="chart-day-count" id="hourly-day-count"></span>
           <div class="tz-group">
             <button class="tz-btn" data-tz="local" onclick="setHourlyTZ('local')">Local</button>
@@ -1496,10 +1497,11 @@ function applyFilter() {
   // Apply the same local-day range before choosing the local or UTC hour.
   const hourlySrc = (rawData.hourly_by_model || []).filter(inRangeAndModel);
   const codexOnly = selectedTool === 'codex';
-  const showPeak = !codexOnly && !hourlySrc.some(r => r.source === 'codex');
-  const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ, showPeak);
-  document.getElementById('peak-legend').hidden = !showPeak;
-  document.getElementById('peak-source-note').hidden = showPeak;
+  const splitPeak = selectedTool === 'all' && rawData.codex_models?.length > 0;
+  const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ, !codexOnly);
+  document.getElementById('peak-legend').hidden = codexOnly;
+  document.getElementById('peak-legend-scope').hidden = !splitPeak;
+  document.getElementById('peak-source-note').hidden = !codexOnly;
   document.getElementById('cache-source-note').hidden = !codexOnly;
   document.getElementById('subagent-source-note').hidden = !codexOnly;
   document.getElementById('subagent-chart-wrap').hidden = codexOnly;
@@ -1542,7 +1544,7 @@ function applyFilter() {
   const cacheEnd = end ?? history[history.length - 1]?.day;
   const writeCost = daily.reduce((sum, d) => sum + d.cache_write_cost, 0);
   renderCacheHitChart(dailyMap, totals, writeCost, cacheStart, cacheEnd);
-  renderHourlyChart(hourlyAgg);
+  renderHourlyChart(hourlyAgg, splitPeak);
   renderModelChart(byModel);
   renderProjectChart(byProject);
   renderSubagentChart(byAgentType);
@@ -1584,30 +1586,33 @@ function renderStats(t) {
 // Bucket rows into 24 hours (display-TZ), summing turns + output, and count
 // the unique days in the input so the caller can compute per-day averages.
 function aggregateHourly(rows, tzMode, showPeak = true) {
-  const byHour = {};
-  for (let h = 0; h < 24; h++) byHour[h] = { turns: 0, output: 0 };
+  const byHour = Array.from({ length: 24 }, () => ({
+    claude: { turns: 0, output: 0 },
+    codex: { turns: 0, output: 0 },
+  }));
   const days = new Set();
   for (const r of rows) {
     const displayHour = tzMode === 'utc' ? r.hour : r.local_hour;
-    byHour[displayHour].turns  += r.turns  || 0;
-    byHour[displayHour].output += r.output || 0;
+    const bucket = byHour[displayHour][r.source === 'codex' ? 'codex' : 'claude'];
+    bucket.turns += r.turns || 0;
+    bucket.output += r.output || 0;
     if (r.day) days.add(r.day);
   }
   const dayCount = days.size;
-  const hours = [];
-  for (let h = 0; h < 24; h++) {
-    hours.push({
-      hour:       h,
-      avgTurns:   dayCount ? byHour[h].turns  / dayCount : 0,
-      avgOutput:  dayCount ? byHour[h].output / dayCount : 0,
-      totalTurns: byHour[h].turns,
-      peak:       showPeak && isPeakHour(h, tzMode),
-    });
-  }
+  const hours = byHour.map((byTool, hour) => {
+    const { claude, codex } = byTool;
+    const totalTurns = claude.turns + codex.turns;
+    return {
+      hour, byTool, totalTurns,
+      avgTurns:  dayCount ? totalTurns / dayCount : 0,
+      avgOutput: dayCount ? (claude.output + codex.output) / dayCount : 0,
+      peak:      showPeak && isPeakHour(hour, tzMode),
+    };
+  });
   return { hours, dayCount };
 }
 
-function renderHourlyChart(agg) {
+function renderHourlyChart(agg, splitPeak = false) {
   const dayCountEl = document.getElementById('hourly-day-count');
   dayCountEl.textContent = agg.dayCount
     ? agg.dayCount + ' day' + (agg.dayCount === 1 ? '' : 's') + ' averaged · ' + tzDisplayName(hourlyTZ)
@@ -1673,10 +1678,18 @@ function renderHourlyChart(agg) {
               return h.peak ? base + ' · Peak — Anthropic US hours' : base;
             },
             label: (item) => {
-              if (item.dataset.label && item.dataset.label.indexOf('turns') !== -1) {
-                return ' Avg turns: ' + item.parsed.y.toFixed(2);
-              }
-              return ' Avg output: ' + fmt(item.parsed.y);
+              const isTurns = item.dataset.yAxisID === 'y';
+              const format = isTurns ? value => value.toFixed(2) : fmt;
+              const total = (isTurns ? ' Avg turns: ' : ' Avg output: ') + format(item.parsed.y);
+              const hour = agg.hours[item.dataIndex];
+              if (!splitPeak || !hour.peak) return total;
+
+              // Use the chart's day count for both tools so their averages add up.
+              const metric = isTurns ? 'turns' : 'output';
+              const split = Object.entries(hour.byTool).map(([source, usage]) =>
+                '   ' + TOOL_LABELS[source] + ': ' + format(usage[metric] / (agg.dayCount || 1))
+              );
+              return [total, ...split];
             },
           }
         },
@@ -1760,7 +1773,8 @@ function cacheRateAxis(points) {
   // Leave at least five percentage points visible around tight clusters.
   const max = Math.min(100, Math.max(5, Math.ceil(high + 1)));
   const min = Math.max(0, Math.min(max - 5, Math.floor(low - 1)));
-  return { min, max };
+  // Let Chart.js choose a whole-number step that fits the tick limit.
+  return { min, max, ticks: { color: C.text, precision: 0, maxTicksLimit: 6, callback: value => value + '%' } };
 }
 
 function renderCacheHitChart(dailyMap, totals, writeCost, start, end) {
@@ -1802,7 +1816,7 @@ function renderCacheHitChart(dailyMap, totals, writeCost, start, end) {
       },
       scales: {
         x: { ticks: { color: C.text, maxTicksLimit: RANGE_TICKS[selectedRange], maxRotation: 0 }, grid: { color: C.border } },
-        y: { ...cacheRateAxis(points), ticks: { color: C.text, stepSize: 1, maxTicksLimit: 6, callback: value => value + '%' },
+        y: { ...cacheRateAxis(points),
           grid: { color: C.border }, border: { display: false } },
       },
     },
@@ -2311,7 +2325,6 @@ async function loadData(forRange = false) {
       document.getElementById('tool-select').value = selectedTool;
     }
     document.getElementById('tool-filter').hidden = !hasCodex;
-    document.getElementById('dashboard-heading').textContent = hasCodex ? 'claude-usage' : 'Claude Code Usage';
     document.querySelectorAll('th.tool-column').forEach(el => el.hidden = !hasCodex);
     if (isFirstLoad || codexModelsChanged || d.all_models.length !== allModelsList.length ||
         d.all_models.some(model => !allModelsList.includes(model))) {
