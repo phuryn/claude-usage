@@ -14,7 +14,7 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 Three Python files, stdlib only, no `pip install` step. Python 3.8+.
 
-- [scanner.py](scanner.py) — parses Claude Code JSONL transcripts into a SQLite DB at `~/.claude/usage.db`.
+- [scanner.py](scanner.py) — parses Claude Code transcripts and Codex rollouts into SQLite at `~/.claude/usage.db`.
 - [cli.py](cli.py) — terminal commands (`scan` / `today` / `week` / `stats` / `dashboard`).
 - [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA at `http://127.0.0.1:8080` by default.
 
@@ -45,24 +45,25 @@ CI ([.github/workflows/tests.yml](.github/workflows/tests.yml)) runs the suite o
 ### Data flow
 
 ```
-~/.claude/projects/**/*.jsonl   →   scanner.parse_jsonl_file()
-~/Library/.../Xcode/...                  ↓
-                              aggregate_sessions() → upsert_sessions() + insert_turns()
+~/.claude/projects/**/*.jsonl or Xcode → scanner.parse_jsonl_file()
+~/.codex/sessions/**/rollout-*.jsonl    → scanner.parse_codex_rollout()
                                          ↓
-                              ~/.claude/usage.db (SQLite)
+                             aggregate_sessions() → upsert_sessions() + insert_turns()
                                          ↓
-                  cli.py queries   ←──────────→   dashboard.py /api/data
+                             ~/.claude/usage.db (SQLite)
+                                         ↓
+                   cli.py queries  ←──────────→  dashboard.py /api/data
 ```
 
-By default the scanner walks both `~/.claude/projects/` and the Xcode coding-assistant directory; missing dirs are silently skipped. Override with `--projects-dir`.
+By default the scanner walks `~/.claude/projects/`, the Xcode coding-assistant directory, and `~/.codex/sessions/`. `CODEX_HOME` relocates the Codex home. Missing directories are skipped. Explicit `--projects-dir` overrides discovery and scans only Claude Code transcripts in that directory.
 
 ### SQLite schema (created/migrated in [scanner.py](scanner.py) `init_db`)
 
-- **`turns`** — one row per assistant API response. The source of truth for tokens and per-model attribution.
-- **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
+- **`turns`** — one row per assistant API response and the source of truth for tokens and per-model attribution. `source` is `claude` or `codex`. A Codex fallback turn retains its rollout path so exact response records can replace it.
+- **`sessions`** — aggregated by `(session_id, source)`, with denormalized totals and a chosen primary model. Migrated rows default to `claude`.
 - **`processed_files`** — incremental-scan tracking `(path, mtime, lines, size)`. Matching metadata skips the file. The cursor counts newline-terminated lines and a final line that parses as a complete JSON object. Reading stops after an unterminated line. File size detects appends even when the mtime stays the same.
 
-A conditional unique index on `turns.message_id` (where non-empty) lets `insert_turns` dedupe replays across rescans with `INSERT ... ON CONFLICT(message_id) DO UPDATE ... WHERE excluded.output_tokens > turns.output_tokens`: a replay is ignored, but a later record of a message first stored mid-stream replaces its partial counts. A query that should use that partial index must repeat its `WHERE` (`message_id IS NOT NULL AND message_id != ''`), or SQLite scans the table.
+A partial unique index on `turns(source, message_id)` scopes response deduplication to the tool. A later Claude record replaces a partial row when output increases. Codex stores the last valid record for a response ID in that rollout's thread. Queries using the index should constrain `source` and repeat its predicate, `message_id IS NOT NULL AND message_id != ''`.
 
 ### Non-obvious invariants
 
@@ -70,27 +71,31 @@ These three things will bite you if you don't know them:
 
 1. **Streaming dedupe by `message.id`.** Claude Code writes multiple JSONL records per API response — only the *last* one for a given `message.id` has the final usage tallies. `parse_jsonl_file` keeps the last record per `message_id` in a dict; earlier records are discarded. Don't sum across records of the same `message_id`.
 
+   Codex `token_usage_record` uses `response_id`. One rollout represents one thread, identified by `session_meta.payload.id`. Its root `session_id` can be shared by child threads. Use exact response records when available. Legacy `token_count` snapshots count when cumulative usage advances consistently with one request. Parse prefix metadata to recover context for appends and insert turns after the shared line cursor.
+
 2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` skips or replaces a turn whose `message_id` is already stored — so session totals would drift. `_recompute_session_totals` (the `UPDATE sessions ... (SELECT SUM ... FROM turns)` block) reconciles this. Preserve it if you refactor scan logic.
 
 3. **Session primary model priority is fable = mythos > opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
 
+   Codex uses the latest retained turn with a known model for its session summary. Recompute Codex totals from retained turns before committing the file cursor.
+
 ### Cost calculation
 
-Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). The dashboard filters session usage by day and model, then prices the matching usage through `sessionCost`.
+Costs are computed at the **per-turn rate**, then summed. For Codex, SQL classifies the request tier before aggregation using total input including both cache buckets. The CLI and dashboard price rows grouped by tool, model and tier. The dashboard filters day, model and tool, then prices the matching session rows through `sessionCost`.
 
 Cache writes come in two prices: the 5-minute lifetime at `cache_write` (1.25× input) and the 1-hour lifetime at 2× input. `turns.cache_creation_1h_tokens` holds the 1-hour share of `cache_creation_tokens`; every row the dashboard prices carries it as `cache_creation_1h`. In the dashboard, price rows through `rowCost(row)` / `sessionCost(session)`, never by passing token fields to `calcCost` by hand — that is how the 1-hour share was dropped at most call sites before v1.5.7.
 
 Pricing is duplicated in two places that **must stay in sync**:
-- [cli.py](cli.py) `PRICING` dict (Python)
-- [dashboard.py](dashboard.py) `PRICING` const inside `HTML_TEMPLATE` (JavaScript)
+- [cli.py](cli.py) `PRICING` and `OPENAI_PRICING` (Python)
+- [dashboard.py](dashboard.py) `PRICING` and `OPENAI_PRICING` in `HTML_TEMPLATE` (JavaScript)
 
-`get_pricing` / `getPricing` resolve in three tiers: exact match → the **longest** key the id starts with, where the key ends at a separator (handles date-suffixed IDs like `claude-opus-4-7-20260215`, and keeps `claude-fable-5-20260601` off `claude-fable-5-2`) → substring fallback on `fable` / `mythos` / `opus` / `sonnet` / `haiku`. Table order doesn't matter. `tests/test_dashboard.py` runs the dashboard's own `getPricing` in node against `get_pricing`, and compares all four prices of both tables. Models that don't match any tier return `None` and are billed at $0 (shown as `n/a`) — this is intentional so local/3rd-party models (gemma, glm, etc.) aren't charged at Sonnet rates.
+`get_pricing` / `getPricing` resolve Claude prices by exact match, longest prefix ending at a separator, then family substring. Codex uses an exact match or a dated suffix on a known model. GPT model IDs never reach the Claude family fallback. Unknown prices contribute $0 and display as `n/a` in the dashboard. `tests/test_dashboard.py` runs the shipped JavaScript in Node, compares both tables including long-context rates, and checks both lookup implementations.
 
 ### Dashboard server
 
 `http.server.BaseHTTPRequestHandler` serves the dashboard page and two API endpoints. The VS Code extension identifies the server from the HTML at `/` before loading the sidebar.
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
-- `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
+- `POST /api/rescan` → incrementally scans new or changed logs. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes the dashboard's `db_path` and any explicit `projects_dirs` override. The scanner resolves default directories, including the Claude roots patched by tests.
 
 Day buckets in the dashboard and CLI use the process's local time zone. The dashboard derives daily totals from the session/day/model rows so cards and tables share the same day keys. Hourly and subagent filters use those same local days. The dashboard uses the server-local date in `/api/data`'s `generated_at` for range bounds and refresh eligibility. Rolling ranges end on that date, inclusive. In Docker, the container's time zone defines the local day. The hourly toggle chooses between each turn's local hour and UTC hour. Local peak shading uses the snapshot's `server_utc_offset_minutes`.
 

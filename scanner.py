@@ -1,5 +1,5 @@
 """
-scanner.py - Scans Claude Code JSONL transcript files and stores data in SQLite.
+scanner.py - Scans Claude Code and Codex JSONL logs into SQLite.
 """
 
 import json
@@ -15,12 +15,37 @@ from datetime import datetime, timezone
 # runtime version has to live here as a constant. Keep this in lockstep with the
 # top CHANGELOG heading and vscode-extension/package.json (a parity test guards
 # all three; see tests/test_version.py).
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 DEFAULT_PROJECTS_DIRS = [PROJECTS_DIR, XCODE_PROJECTS_DIR]
+CODEX_LONG_CONTEXT_THRESHOLD = 272_000
+LONG_CONTEXT_SQL = (
+    "source = 'codex' AND "
+    f"input_tokens + cache_read_tokens + cache_creation_tokens > {CODEX_LONG_CONTEXT_THRESHOLD}"
+)
+
+SESSIONS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id      TEXT,
+        project_name    TEXT,
+        first_timestamp TEXT,
+        last_timestamp  TEXT,
+        git_branch      TEXT,
+        total_input_tokens      INTEGER DEFAULT 0,
+        total_output_tokens     INTEGER DEFAULT 0,
+        total_cache_read        INTEGER DEFAULT 0,
+        total_cache_creation    INTEGER DEFAULT 0,
+        total_cache_creation_1h INTEGER DEFAULT 0,
+        model           TEXT,
+        turn_count      INTEGER DEFAULT 0,
+        topic           TEXT,
+        source          TEXT NOT NULL DEFAULT 'claude' CHECK (source IN ('claude', 'codex')),
+        PRIMARY KEY (session_id, source)
+    )
+"""
 
 # Higher number = higher priority when choosing a session's primary model.
 # Fable / Mythos are Anthropic's most capable class, so they outrank Opus.
@@ -60,23 +85,8 @@ def local_timestamp_sql(timestamp, pattern="%Y-%m-%d"):
 
 
 def init_db(conn):
+    conn.execute(SESSIONS_SCHEMA)
     conn.executescript("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            session_id      TEXT PRIMARY KEY,
-            project_name    TEXT,
-            first_timestamp TEXT,
-            last_timestamp  TEXT,
-            git_branch      TEXT,
-            total_input_tokens      INTEGER DEFAULT 0,
-            total_output_tokens     INTEGER DEFAULT 0,
-            total_cache_read        INTEGER DEFAULT 0,
-            total_cache_creation    INTEGER DEFAULT 0,
-            total_cache_creation_1h INTEGER DEFAULT 0,
-            model           TEXT,
-            turn_count      INTEGER DEFAULT 0,
-            topic           TEXT
-        );
-
         CREATE TABLE IF NOT EXISTS turns (
             id                      INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id              TEXT,
@@ -91,7 +101,9 @@ def init_db(conn):
             cwd                     TEXT,
             message_id              TEXT,
             is_subagent             INTEGER DEFAULT 0,
-            agent_id                TEXT
+            agent_id                TEXT,
+            source                  TEXT NOT NULL DEFAULT 'claude' CHECK (source IN ('claude', 'codex')),
+            rollout_path            TEXT
         );
 
         CREATE TABLE IF NOT EXISTS processed_files (
@@ -119,7 +131,6 @@ def init_db(conn):
 
         CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
         CREATE INDEX IF NOT EXISTS idx_turns_timestamp ON turns(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_sessions_first ON sessions(first_timestamp);
         CREATE INDEX IF NOT EXISTS idx_agents_type ON agents(agent_type);
     """)
     # Add message_id column if upgrading from older schema
@@ -141,11 +152,38 @@ def init_db(conn):
     # column-add event), so it also covers DBs that gained the column from an
     # earlier build that predated the backfill.
     _ensure_column(conn, "sessions", "topic", "TEXT")
-    # Conditional unique index: only dedup non-null message IDs
+    _ensure_column(conn, "turns", "source",
+                   "TEXT NOT NULL DEFAULT 'claude' CHECK (source IN ('claude', 'codex'))")
+    # Only legacy Codex token_count rows need a file owner. If explicit response
+    # records later appear, the fallback rows for that file are superseded.
+    _ensure_column(conn, "turns", "rollout_path", "TEXT")
+    if "source" not in {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}:
+        # Serialize the copy and index change against startup scan and readers.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if "source" not in {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions RENAME TO sessions_before_sources")
+                conn.execute(SESSIONS_SCHEMA)
+                conn.execute("""
+                    INSERT INTO sessions (
+                        session_id, project_name, first_timestamp, last_timestamp, git_branch,
+                        total_input_tokens, total_output_tokens, total_cache_read,
+                        total_cache_creation, total_cache_creation_1h, model, turn_count, topic
+                    )
+                    SELECT session_id, project_name, first_timestamp, last_timestamp, git_branch,
+                           total_input_tokens, total_output_tokens, total_cache_read,
+                           total_cache_creation, total_cache_creation_1h, model, turn_count, topic
+                    FROM sessions_before_sources
+                """)
+                conn.execute("DROP TABLE sessions_before_sources")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_first ON sessions(first_timestamp)")
+    # Create the scoped index before dropping the old one.
     conn.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_message_id
-        ON turns(message_id) WHERE message_id IS NOT NULL AND message_id != ''
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_source_message_id
+        ON turns(source, message_id) WHERE message_id IS NOT NULL AND message_id != ''
     """)
+    conn.execute("DROP INDEX IF EXISTS idx_turns_message_id")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_rollout_path ON turns(rollout_path) WHERE rollout_path IS NOT NULL")
     conn.commit()
 
 
@@ -204,7 +242,7 @@ def _backfill_topics(conn, jsonl_files):
     in schema_meta (see scan()). Returns the number of sessions filled.
     """
     needing = {r["session_id"] for r in conn.execute(
-        "SELECT session_id FROM sessions WHERE topic IS NULL OR topic = ''")}
+        "SELECT session_id FROM sessions WHERE source = 'claude' AND (topic IS NULL OR topic = '')")}
     if not needing:
         return 0
 
@@ -240,7 +278,7 @@ def _backfill_topics(conn, jsonl_files):
 
     for sid, title in titles.items():
         conn.execute(
-            "UPDATE sessions SET topic = ? WHERE session_id = ? "
+            "UPDATE sessions SET topic = ? WHERE source = 'claude' AND session_id = ? "
             "AND (topic IS NULL OR topic = '')", (title, sid))
     conn.commit()
     return len(titles)
@@ -294,17 +332,31 @@ def _backfill_agent_types(conn, jsonl_files):
     return len(found)
 
 
-def _recompute_session_totals(conn):
+def _recompute_session_totals(conn, codex_session=None):
     """Set every session's token totals to the sums of its turns."""
-    conn.execute("""
+    turn_session = "turns.session_id = sessions.session_id AND turns.source = sessions.source"
+    where = "WHERE session_id = ? AND source = 'codex'" if codex_session else ""
+    conn.execute(f"""
         UPDATE sessions SET
-            total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-            total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-            total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-            total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-            total_cache_creation_1h = COALESCE((SELECT SUM(cache_creation_1h_tokens) FROM turns WHERE turns.session_id = sessions.session_id), 0),
-            turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE turns.session_id = sessions.session_id), 0)
-    """)
+            total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM turns WHERE {turn_session}), 0),
+            total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM turns WHERE {turn_session}), 0),
+            total_cache_read = COALESCE((SELECT SUM(cache_read_tokens) FROM turns WHERE {turn_session}), 0),
+            total_cache_creation = COALESCE((SELECT SUM(cache_creation_tokens) FROM turns WHERE {turn_session}), 0),
+            total_cache_creation_1h = COALESCE((SELECT SUM(cache_creation_1h_tokens) FROM turns WHERE {turn_session}), 0),
+            turn_count = COALESCE((SELECT COUNT(*) FROM turns WHERE {turn_session}), 0)
+        {where}
+    """, (codex_session,) if codex_session else ())
+    if codex_session:
+        # Codex has no Claude-style capability ranking. Keep the latest
+        # attributed model from the turns actually retained after deduplication.
+        conn.execute("""
+            UPDATE sessions SET model = (
+                SELECT model FROM turns
+                WHERE session_id = ? AND source = 'codex' AND model != ''
+                ORDER BY timestamp DESC, rowid DESC LIMIT 1
+            )
+            WHERE session_id = ? AND source = 'codex'
+        """, (codex_session, codex_session))
 
 
 def _repair_unknown_projects(conn):
@@ -318,16 +370,17 @@ def _repair_unknown_projects(conn):
     only sessions still named 'unknown'. Returns the number renamed.
     """
     rows = conn.execute("""
-        SELECT s.session_id,
+        SELECT s.session_id, s.source,
                (SELECT t.cwd FROM turns t
-                 WHERE t.session_id = s.session_id AND t.cwd IS NOT NULL AND t.cwd != ''
+                 WHERE t.session_id = s.session_id AND t.source = s.source
+                   AND t.cwd IS NOT NULL AND t.cwd != ''
                  ORDER BY t.timestamp LIMIT 1) AS cwd
         FROM sessions s
         WHERE s.project_name = 'unknown' OR s.project_name IS NULL OR s.project_name = ''
     """).fetchall()
-    fixed = [(project_name_from_cwd(r["cwd"]), r["session_id"]) for r in rows if r["cwd"]]
+    fixed = [(project_name_from_cwd(r["cwd"]), r["session_id"], r["source"]) for r in rows if r["cwd"]]
     if fixed:
-        conn.executemany("UPDATE sessions SET project_name = ? WHERE session_id = ?", fixed)
+        conn.executemany("UPDATE sessions SET project_name = ? WHERE session_id = ? AND source = ?", fixed)
     return len(fixed)
 
 
@@ -382,7 +435,7 @@ def _backfill_cache_1h(conn, jsonl_files):
             # can use that partial index instead of scanning turns per row.
             cur = conn.executemany("""
                 UPDATE turns SET cache_creation_1h_tokens = MIN(?, cache_creation_tokens)
-                WHERE message_id = ? AND message_id IS NOT NULL AND message_id != ''
+                WHERE source = 'claude' AND message_id = ? AND message_id IS NOT NULL AND message_id != ''
             """, rows)
             if cur.rowcount and cur.rowcount > 0:
                 updated += cur.rowcount
@@ -701,6 +754,125 @@ def parse_jsonl_file(filepath):
     return list(session_meta.values()), turns, list(agents.values()), line_count
 
 
+def _codex_token_buckets(usage):
+    """Convert provider input (including cache) into disjoint buckets."""
+    if not isinstance(usage, dict):
+        return None
+    fields = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+    values = tuple(usage.get(field, 0) for field in fields)
+    if any(type(value) is not int or value < 0 for value in values):
+        return None
+    inp, read, write, out = values
+    if read + write > inp:
+        return None
+    return inp - read - write, read, write, out
+
+
+def parse_codex_rollout(filepath, old_lines=0):
+    """Recover rollout context and collect usage beyond the saved line cursor."""
+    meta = None
+    model = ""
+    models_by_turn = {}
+    seen_responses = {}
+    legacy_turns = []
+    previous_total = None
+    has_responses = False
+    line_count = 0
+
+    with open(filepath, encoding="utf-8", errors="replace", newline="\n") as stream:
+        for line_count, line in _complete_lines(stream):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            kind = record.get("type")
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            timestamp = record.get("timestamp") or ""
+
+            if kind == "session_meta" and meta is None:
+                # id identifies the rollout's thread. session_id can be the
+                # root shared by several threads, each with its own cwd/model.
+                session_id = payload.get("id") or payload.get("session_id")
+                if not session_id:
+                    continue
+                cwd = payload.get("cwd") or ""
+                meta = {
+                    "session_id": session_id,
+                    "source": "codex",
+                    "project_name": project_name_from_cwd(cwd),
+                    "first_timestamp": payload.get("timestamp") or timestamp,
+                    "last_timestamp": timestamp,
+                    "git_branch": (payload.get("git") or {}).get("branch") or "",
+                }
+                continue
+            if meta is None:
+                continue
+            if kind == "turn_context":
+                model = payload.get("model") or ""
+                if payload.get("turn_id"):
+                    models_by_turn[payload["turn_id"]] = model
+                continue
+
+            fallback = False
+            turn_model = model
+            if kind == "token_usage_record" and payload.get("response_id"):
+                if payload.get("thread_id") and payload["thread_id"] != meta["session_id"]:
+                    continue
+                buckets = _codex_token_buckets(payload.get("usage"))
+                if buckets is None:
+                    continue
+                has_responses = True
+                if line_count <= old_lines:
+                    continue
+                message_id = "response:" + payload["response_id"]
+                turn_model = models_by_turn.get(payload.get("turn_id"), model)
+            elif (not has_responses and kind == "event_msg" and
+                  payload.get("type") == "token_count" and isinstance(payload.get("info"), dict)):
+                info = payload["info"]
+                total = _codex_token_buckets(info.get("total_token_usage"))
+                if total is None or total == previous_total:
+                    continue
+                last = _codex_token_buckets(info.get("last_token_usage"))
+                delta = (tuple(new - old for new, old in zip(total, previous_total))
+                         if previous_total is not None else last)
+                previous_total = total
+                # A context-only or spending-only update can leave the last
+                # request unchanged. Price only snapshots attributable to one
+                # request; a larger cumulative jump might span multiple tiers.
+                if line_count <= old_lines or last != delta:
+                    continue
+                message_id = "token_count:" + json.dumps([meta["session_id"], line_count])
+                buckets = last
+                fallback = True
+            else:
+                continue
+
+            if buckets is None or (fallback and not any(buckets)):
+                continue
+            inp, read, write, out = buckets
+            turn = {
+                "session_id": meta["session_id"], "source": "codex",
+                "timestamp": timestamp, "model": turn_model,
+                "input_tokens": inp, "output_tokens": out,
+                "cache_read_tokens": read, "cache_creation_tokens": write,
+                "message_id": message_id, "tool_name": None, "cwd": cwd,
+            }
+            if fallback:
+                turn["rollout_path"] = str(filepath)
+                legacy_turns.append(turn)
+            else:
+                seen_responses[message_id] = turn
+
+    turns = list(seen_responses.values()) if has_responses else legacy_turns
+    if turns:
+        meta["last_timestamp"] = max(t["timestamp"] for t in turns)
+    return meta, turns, line_count, has_responses
+
+
 def aggregate_sessions(session_metas, turns):
     """Aggregate turn data back into session-level stats."""
     from collections import defaultdict, Counter
@@ -724,12 +896,12 @@ def aggregate_sessions(session_metas, turns):
         s["total_cache_creation"] += t["cache_creation_tokens"]
         s["total_cache_creation_1h"] += t.get("cache_creation_1h_tokens", 0)
         s["turn_count"] += 1
-        if t["model"]:
+        if t["model"] and t.get("source", "claude") == "claude":
             session_model_counts[t["session_id"]][t["model"]] += 1
 
     for sid, counts in session_model_counts.items():
         if counts:
-            session_stats[sid]["model"] = counts.most_common(1)[0][0]
+            session_stats[sid]["model"] = max(counts, key=lambda model: (_model_priority(model), counts[model]))
 
     # Merge into session_metas
     result = []
@@ -743,10 +915,10 @@ def aggregate_sessions(session_metas, turns):
 def upsert_sessions(conn, sessions):
     for s in sessions:
         # Check if session exists
+        source = s.get("source", "claude")
+        session_key = (s["session_id"], source)
         existing = conn.execute(
-            "SELECT total_input_tokens, total_output_tokens, total_cache_read, "
-            "total_cache_creation, turn_count FROM sessions WHERE session_id = ?",
-            (s["session_id"],)
+            "SELECT model, topic FROM sessions WHERE session_id = ? AND source = ?", session_key
         ).fetchone()
 
         # A session seen only via a title record (custom-title / ai-title carry a
@@ -762,33 +934,29 @@ def upsert_sessions(conn, sessions):
                     (session_id, project_name, first_timestamp, last_timestamp,
                      git_branch, total_input_tokens, total_output_tokens,
                      total_cache_read, total_cache_creation, total_cache_creation_1h,
-                     model, turn_count, topic)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     model, turn_count, topic, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 s["session_id"], s["project_name"], s["first_timestamp"],
                 s["last_timestamp"], s["git_branch"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
                 s.get("total_cache_creation_1h", 0),
-                s["model"], s["turn_count"], s.get("topic")
+                s["model"], s["turn_count"], s.get("topic"), source
             ))
         else:
             # Update: add new tokens on top of existing (since we only insert new turns)
             # Keep the highest-priority model (e.g. opus over haiku from subagents)
-            existing_row = conn.execute(
-                "SELECT model, topic FROM sessions WHERE session_id = ?",
-                (s["session_id"],)
-            ).fetchone()
-            existing_model = existing_row["model"]
+            existing_model = existing["model"]
             new_model = s["model"]
-            if _model_priority(new_model) > _model_priority(existing_model):
+            if source == "claude" and _model_priority(new_model) > _model_priority(existing_model):
                 model_to_set = new_model
             else:
                 model_to_set = existing_model
 
             # Update topic if the new scan found one and the existing is empty
             new_topic = s.get("topic")
-            existing_topic = existing_row["topic"]
+            existing_topic = existing["topic"]
             topic_to_set = new_topic if new_topic else existing_topic
 
             # A row created from a title-only prefix may carry project "unknown";
@@ -805,7 +973,7 @@ def upsert_sessions(conn, sessions):
                     turn_count = turn_count + ?,
                     model = ?,
                     topic = ?
-                WHERE session_id = ?
+                WHERE session_id = ? AND source = ?
             """, (
                 s["project_name"],
                 s["last_timestamp"],
@@ -813,7 +981,7 @@ def upsert_sessions(conn, sessions):
                 s["total_cache_read"], s["total_cache_creation"],
                 s.get("total_cache_creation_1h", 0),
                 s["turn_count"], model_to_set, topic_to_set,
-                s["session_id"]
+                *session_key
             ))
 
 
@@ -834,9 +1002,9 @@ def insert_turns(conn, turns):
         INSERT INTO turns
             (session_id, timestamp, model, input_tokens, output_tokens,
              cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens,
-             tool_name, cwd, message_id, is_subagent, agent_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(message_id) WHERE message_id IS NOT NULL AND message_id != ''
+             tool_name, cwd, message_id, is_subagent, agent_id, source, rollout_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source, message_id) WHERE message_id IS NOT NULL AND message_id != ''
         DO UPDATE SET
             timestamp                = excluded.timestamp,
             model                    = excluded.model,
@@ -848,14 +1016,15 @@ def insert_turns(conn, turns):
             tool_name                = excluded.tool_name,
             is_subagent              = excluded.is_subagent,
             agent_id                 = excluded.agent_id
-        WHERE excluded.output_tokens > turns.output_tokens
+        WHERE (excluded.source = 'claude' AND excluded.output_tokens > turns.output_tokens)
+           OR (excluded.source = 'codex' AND excluded.session_id = turns.session_id)
     """, [
         (t["session_id"], t["timestamp"], t["model"],
          t["input_tokens"], t["output_tokens"],
          t["cache_read_tokens"], t["cache_creation_tokens"],
          t.get("cache_creation_1h_tokens", 0),
          t["tool_name"], t["cwd"], t.get("message_id", ""),
-         t.get("is_subagent", 0), t.get("agent_id"))
+         t.get("is_subagent", 0), t.get("agent_id"), t.get("source", "claude"), t.get("rollout_path"))
         for t in turns
     ])
 
@@ -879,6 +1048,16 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             print(f"Scanning {d} ...")
         jsonl_files.extend(glob.glob(str(d / "**" / "*.jsonl"), recursive=True))
     jsonl_files.sort()
+    codex_files = []
+    if not projects_dirs and not projects_dir:
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        codex_sessions = codex_home / "sessions"
+        codex_files = sorted(str(path) for path in codex_sessions.rglob("rollout-*.jsonl"))
+        if verbose and codex_files:
+            print(f"Scanning {codex_sessions} ...")
+        # A path has one parser and one cursor, even with overlapping roots.
+        codex_file_set = set(codex_files)
+        jsonl_files = [path for path in jsonl_files if path not in codex_file_set]
 
     # One-time topic backfill for DBs whose sessions predate topic support: fill
     # topics from title records in already-processed transcripts that an
@@ -918,7 +1097,9 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
     total_turns = 0
     total_sessions = set()
 
-    for filepath in jsonl_files:
+    for filepath, source in [(path, "claude") for path in jsonl_files] + [
+        (path, "codex") for path in codex_files
+    ]:
         try:
             stat = os.stat(filepath)
         except OSError:
@@ -939,6 +1120,37 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             status = "NEW" if is_new else "UPD"
             print(f"  [{status}] {filepath}")
 
+        if source == "codex":
+            old_lines = row["lines"] if row else 0
+            # A shortened rollout may have an entirely different prefix.
+            if row and row["size"] is not None and stat.st_size < row["size"]:
+                old_lines = 0
+            try:
+                meta, turns, line_count, has_responses = parse_codex_rollout(filepath, old_lines)
+            except OSError:
+                continue
+            with conn:
+                removed = (conn.execute("DELETE FROM turns WHERE rollout_path = ?", (filepath,)).rowcount
+                           if has_responses else 0)
+                if meta and turns:
+                    upsert_sessions(conn, aggregate_sessions([meta], turns))
+                    insert_turns(conn, turns)
+                    total_sessions.add((source, meta["session_id"]))
+                    total_turns += len(turns)
+                if meta and (turns or removed):
+                    _recompute_session_totals(conn, meta["session_id"])
+                conn.execute("""
+                    INSERT OR REPLACE INTO processed_files (path, mtime, lines, size)
+                    VALUES (?, ?, ?, ?)
+                """, (filepath, stat.st_mtime, line_count, stat.st_size))
+            if is_new and turns:
+                new_files += 1
+            elif not is_new and line_count > old_lines:
+                updated_files += 1
+            elif not is_new:
+                skipped_files += 1
+            continue
+
         if is_new:
             # New file: full parse (single read, returns line count)
             session_metas, turns, agents, line_count = parse_jsonl_file(filepath)
@@ -949,7 +1161,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                 upsert_sessions(conn, sessions)
                 insert_turns(conn, turns)
                 for s in sessions:
-                    total_sessions.add(s["session_id"])
+                    total_sessions.add((source, s["session_id"]))
                 total_turns += len(turns)
                 new_files += 1
 
@@ -1103,7 +1315,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                 upsert_sessions(conn, sessions)
                 insert_turns(conn, new_turns)
                 for s in sessions:
-                    total_sessions.add(s["session_id"])
+                    total_sessions.add((source, s["session_id"]))
                 total_turns += len(new_turns)
             updated_files += 1
 

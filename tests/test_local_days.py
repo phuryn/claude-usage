@@ -31,7 +31,7 @@ class TestLocalDays(unittest.TestCase):
             conn.execute("""
                 INSERT INTO sessions (session_id, first_timestamp, last_timestamp)
                 VALUES (?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET last_timestamp = excluded.last_timestamp
+                ON CONFLICT(session_id, source) DO UPDATE SET last_timestamp = excluded.last_timestamp
             """, (session, timestamp, timestamp))
             conn.execute("""
                 INSERT INTO turns (session_id, timestamp, model, input_tokens, is_subagent, agent_id)

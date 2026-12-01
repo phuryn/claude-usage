@@ -6,7 +6,7 @@
 
 **Pro and Max subscribers get a progress bar. This gives you the full picture.**
 
-Claude Code writes detailed usage logs locally — token counts, models, sessions, projects — regardless of your plan. This dashboard reads those logs and turns them into charts and cost estimates. Works on API, Pro, and Max plans.
+claude-usage reads local usage logs from Claude Code and OpenAI Codex. See token counts, models, sessions, projects, and estimated API costs in the dashboard or terminal.
 
 Usage data stays on the machine running the dashboard. The VS Code extension has an anonymous sidebar-opening event with an opt-out. [Privacy and network requests](docs/privacy.md).
 
@@ -20,12 +20,13 @@ Available as a **web app** (`python cli.py dashboard`) and as a [**VS Code exten
 
 ## What this tracks
 
-Works on **API, Pro, and Max plans** — Claude Code writes local usage logs regardless of subscription type. This tool reads those logs and gives you visibility that Anthropic's UI doesn't provide.
+Works with Claude Code API, Pro, and Max usage and with Codex usage on API and ChatGPT plans when local logs are available.
 
 Captures usage from:
 - **Claude Code CLI** (`claude` command in terminal)
 - **VS Code extension** (Claude Code sidebar)
 - **Dispatched Code sessions** (sessions routed through Claude Code)
+- **Codex CLI** sessions written to the local rollout directory
 
 **Not captured:**
 - **Cowork sessions** — these run server-side and do not write local JSONL transcripts
@@ -92,6 +93,8 @@ The script builds the image, then runs the container with:
 
 The image sets `CLAUDE_USAGE_DOCKER=1` and binds to `0.0.0.0` inside the container. This makes the dashboard require a loopback `Host` and the dashboard's own origin for browser rescans. When running the image directly, publish the port with `-p 127.0.0.1:9898:8080`. The image applies the same checks to both paths.
 
+The launcher reads Claude Code logs from its existing mount. To include Codex when running the image directly, mount only the host's rollout directory read-only with `--mount type=bind,source="$HOME/.codex/sessions",target=/codex/sessions,readonly -e CODEX_HOME=/codex`. If you use a custom Codex home, use its `sessions` directory as the source.
+
 ---
 
 ## Usage
@@ -124,22 +127,24 @@ HOST=0.0.0.0 PORT=9000 python cli.py dashboard
 python cli.py scan --projects-dir /path/to/transcripts
 ```
 
-The scanner is incremental — it tracks each file's path and modification time, so re-running `scan` is fast and only processes new or changed files.
+The scanner tracks each file's path, size, modification time and completed lines. It skips unchanged files and picks up appended usage on a rescan.
 
-By default, the scanner checks both `~/.claude/projects/` and the Xcode Claude integration directory (`~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects/`), skipping any that don't exist. Use `--projects-dir` to scan a custom location instead.
+By default, the scanner checks `~/.claude/projects/`, the Xcode Claude integration directory (`~/Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/projects/`), and `~/.codex/sessions/` for `rollout-*.jsonl`. Set `CODEX_HOME` to the Codex home directory that contains `sessions`. Missing directories are skipped. With `--projects-dir`, the scanner reads only Claude Code transcripts in the specified directory. This also applies to dashboard startup and Rescan.
 
 ---
 
 ## How it works
 
 Claude Code writes one JSONL file per session to `~/.claude/projects/`. Each line is a JSON record; `assistant`-type records contain:
-- `message.usage.input_tokens` — raw prompt tokens
+- `message.usage.input_tokens` — uncached prompt tokens
 - `message.usage.output_tokens` — generated tokens
 - `message.usage.cache_creation_input_tokens` — tokens written to prompt cache
 - `message.usage.cache_read_input_tokens` — tokens served from prompt cache
 - `message.model` — the model used (e.g. `claude-sonnet-4-6`)
 
-`scanner.py` parses those files and stores the data in a SQLite database at `~/.claude/usage.db`.
+For Codex, `scanner.py` uses each response's `token_usage_record` and the model from `turn_context`. It subtracts cache reads and writes from reported input so each token appears in one bucket. When a rollout has only older `token_count` events, it uses the last-request counts when the cumulative counts advance consistently with one request. In a file containing both formats, response records take precedence, so an older prefix of a resumed rollout may be omitted. Archived rollouts and Codex plan limits are outside the scan.
+
+Both tools share the SQLite database at `~/.claude/usage.db`. Existing history is migrated as Claude Code usage. When the dashboard has Codex data, the Tool filter narrows the existing date and model selections. Session, project and branch tables show the tool. The Codex view labels subagent dispatches, 1-hour cache writes and Anthropic peak hours as Claude Code information.
 
 `dashboard.py` serves a single-page dashboard at `http://127.0.0.1:8080` by default, with Chart.js loaded from a CDN and checked by the browser for integrity. While the selected range includes today, the dashboard incrementally scans for new usage and refreshes the view every 30 seconds. Model and date filters have bookmarkable URLs. A sticky section nav jumps between sections, and every chart/table can be collapsed (remembered across reloads). The bind address and port can be configured with the `--host` and `--port` flags, or the `HOST` and `PORT` environment variables (defaults: `localhost`, `8080`).
 
@@ -149,9 +154,9 @@ Usage days, dashboard ranges such as Today, and the hourly chart's Local mode us
 
 ## Cost estimates
 
-Costs are calculated using **Anthropic API pricing as of December 2026** ([platform.claude.com pricing](https://platform.claude.com/docs/en/about-claude/pricing)).
+Cost estimates use the December 2026 standard API rates. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
 
-**Only models whose name contains `fable`, `mythos`, `opus`, `sonnet`, or `haiku` are included in cost calculations.** Local models, unknown models, and any other model names are excluded (shown as `n/a`).
+Claude Code prices use known Claude models and their family names. Codex prices use listed OpenAI models and dated snapshots of those same models. Usage with no known price shows `n/a` and contributes zero to estimated cost.
 
 | Model | Input | Output | Cache write (5 min) | Cache write (1 h) | Cache read |
 |-------|-------|--------|------------|------------|-----------|
@@ -166,9 +171,11 @@ Costs are calculated using **Anthropic API pricing as of December 2026** ([platf
 | claude-haiku-5-5 (prompts up to 100K tokens) | $0.10/MTok | $0.50/MTok | $0.125/MTok | $0.20/MTok | $0.01/MTok |
 | claude-haiku-4-7 … 4-5 | $1.00/MTok | $5.00/MTok | $1.25/MTok | $2.00/MTok | $0.10/MTok |
 
-Claude Code writes most of its prompt cache with the 1-hour lifetime, which costs 2× the input price instead of 1.25×; the scanner reads that split from each response and prices the two kinds separately. Haiku 5.5 costs 5× more for a request whose prompt is over 100K tokens; the tool doesn't track prompt size per request, so it uses the lower price and long Haiku 5.5 prompts are underestimated.
+Claude Code writes most of its prompt cache with the 1-hour lifetime. The scanner reads the split from each response and prices each lifetime separately. Haiku 5.5 prompts over 100K are estimated using the lower rate and can be underestimated.
 
-> **Note:** These are API prices. If you use Claude Code via a Max or Pro subscription, your actual cost structure is different (subscription-based, not per-token).
+For Codex, reasoning tokens bill at the output rate and are already included in `output_tokens`. Cache writes use the 30-minute rate when available because rollouts do not identify their lifetime. The sampled responses reported zero cache writes. When a model has long-context rates, the entire request uses that tier if its reported input exceeds 272,000 tokens, including cached input and cache writes.
+
+> These estimates show what the same usage would cost at standard API rates. Claude Pro/Max and ChatGPT plan charges follow the terms of your subscription.
 
 ---
 

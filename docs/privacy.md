@@ -1,6 +1,6 @@
 # Privacy
 
-Claude Usage reads Claude Code transcripts and keeps the SQLite database, usage reports, and cost estimates on the machine running the tool. The CLI, standalone browser dashboard, Docker image, and Homebrew installation send no telemetry. The dashboard page embedded in the VS Code sidebar also sends no telemetry. The extension host can send one anonymous event when the sidebar opens.
+Claude Usage reads Claude Code transcripts and Codex rollouts and keeps the SQLite database, usage reports, and cost estimates on the machine running the tool. The CLI, standalone browser dashboard, Docker image, and Homebrew installation send no telemetry. The dashboard page embedded in the VS Code sidebar also sends no telemetry. The extension host can send one anonymous event when the sidebar opens.
 
 ## Sidebar-opening telemetry
 
@@ -44,4 +44,4 @@ To opt out, set **Claude Usage › Telemetry: Enabled** to off or set `"claudeUs
 - The dashboard loads Chart.js 4.4.0 from jsDelivr. The browser checks the script against its Subresource Integrity hash.
 - The standalone dashboard checks GitHub's public releases API for a newer version and caches a successful result for 24 hours in the browser. The embedded dashboard leaves update checks to the editor. The lookup sends no usage data.
 - The extension probes the local dashboard server on `127.0.0.1`. The dashboard itself loads data from its own server and requests a rescan from that server during auto-refresh and when you click **Rescan**. CSV downloads are generated in the page.
-- Links to Anthropic pricing, GitHub, the VS Code Marketplace, and the newsletter open only when followed. Installing or updating through an editor, package manager, Git, or Docker uses that tool's normal download sources.
+- Links to Anthropic pricing, OpenAI pricing, GitHub, the VS Code Marketplace, and the newsletter open only when followed. Installing or updating through an editor, package manager, Git, or Docker uses that tool's normal download sources.
