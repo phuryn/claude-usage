@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.5.9 — TBD
+## v1.5.9 — 2026-12-01
 
 ### Dashboard / CLI
 
