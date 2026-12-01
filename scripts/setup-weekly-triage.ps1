@@ -18,7 +18,7 @@
 # What this DOES NOT do:
 #   - Does not grant any new permissions. Claude Code's settings govern
 #     what the routine can do.
-#   - Does not push to main. Per /triage workflow, only DEV is pushed.
+#   - Reads open PRs and issues and writes a local classification report.
 
 [CmdletBinding()]
 param(
@@ -83,7 +83,7 @@ $task = New-ScheduledTask `
     -Trigger $trigger `
     -Settings $settings `
     -Principal $principal `
-    -Description "Run /triage on $RepoRoot every $DayOfWeek at $Time. Pushes DEV, never main."
+    -Description "Write a read-only GitHub triage report in $RepoRoot\logs every $DayOfWeek at $Time."
 
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
 
