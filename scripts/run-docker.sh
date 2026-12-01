@@ -34,7 +34,6 @@ docker run --rm -d \
   -p "127.0.0.1:$PORT:8080" \
   -v "$HOME/.claude:/root/.claude:ro" \
   -v "${CONTAINER}-data:/data" \
-  -e HOST=0.0.0.0 \
   "$IMAGE"
 
 echo "✅  Running at http://127.0.0.1:${PORT}"

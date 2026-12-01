@@ -47,6 +47,12 @@ if (!path.basename(vsix).includes(`-${version}.vsix`)) {
   process.exit(1);
 }
 
+const ovsx = path.join(root, "node_modules", "ovsx", "bin", "ovsx");
+if (!existsSync(ovsx)) {
+  console.error("Open VSX CLI is missing. Run npm ci in vscode-extension first.");
+  process.exit(1);
+}
+
 /**
  * OPEN_VSX_API_KEY from a gitignored .env: this folder's own first, then the
  * sibling grok-build-vscode checkout's, which holds the key for the same
@@ -72,11 +78,10 @@ if (!token) {
 
 console.log(`Publishing ${path.basename(vsix)} to Open VSX...`);
 try {
-  execFileSync("npx", ["--yes", "ovsx", "publish", vsix], {
+  execFileSync(process.execPath, [ovsx, "publish", vsix], {
     stdio: "inherit",
     cwd: root,
     env: { ...process.env, OVSX_PAT: token },
-    shell: process.platform === "win32",
   });
 } catch {
   process.exit(1);

@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.5.11 — TBD
+
+### Dashboard
+
+- Fixed Previous Month after server midnight by fetching the current server date when a range is selected.
+- Required loopback hosts and same-origin browser rescans when running the dashboard in Docker.
+
+### Packaging
+
+- Locked the VS Code extension packaging and publishing tools and their dependencies.
+
 ## v1.5.10 — 2026-12-01
 
 ### Dashboard

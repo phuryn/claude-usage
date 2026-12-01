@@ -274,19 +274,77 @@ updateURL = () => {};
   generated_at = '2026-04-04 00:00:00';
   await tick();
   const updated = elements.meta.innerHTML;
-  setRange('prev-month');
+  await setRange('prev-month');
   console.log(JSON.stringify({ events, nowReads, renders, updated, previous: elements.meta.innerHTML, stopped: !tick }));
 })();
 """)
         self.assertEqual(result, {
             "events": [["/api/data", "GET"], 30000, ["/api/rescan", "POST"],
-                       ["/api/data", "GET"], ["clear", 1]],
+                       ["/api/data", "GET"], ["clear", 1], ["/api/data", "GET"]],
             "nowReads": 0,
             "renders": [{"start": "2026-04-03", "end": "2026-04-03"},
                         {"start": "2026-04-04", "end": "2026-04-04"},
                         {"start": "2026-03-01", "end": "2026-03-31"}],
             "updated": "Updated: 2026-04-04 00:00:00<br>Auto-refresh in 30s",
             "previous": "Updated: 2026-04-04 00:00:00",
+            "stopped": True,
+        })
+
+    def test_selecting_previous_month_after_server_month_rollover(self):
+        actual = self.run_script(r"""
+selectedRange = 'prev-month';
+let generated_at = '2026-03-31 23:59:59';
+const renders = [];
+let intervals = 0, loads = 0;
+global.setInterval = () => ++intervals;
+global.clearInterval = () => {};
+global.fetch = async () => {
+  loads++;
+  const snapshot = { all_models: [], generated_at };
+  return { json: async () => snapshot };
+};
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  await loadData();
+  generated_at = '2026-04-01 00:00:00';
+  const today = setRange('today');
+  const previous = setRange('prev-month');
+  await Promise.all([today, previous]);
+  console.log(JSON.stringify({ renders, loads, intervals, stopped: autoRefreshTimer === null }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-02-01", "end": "2026-02-28"},
+                        {"start": "2026-03-01", "end": "2026-03-31"}],
+            "loads": 3,
+            "intervals": 1,
+            "stopped": True,
+        })
+
+    def test_outstanding_refresh_cannot_replace_range_selection_snapshot(self):
+        actual = self.run_script(r"""
+selectedRange = 'today';
+const renders = [];
+let finishOldLoad;
+rawData = { generated_at: '2026-03-31 23:59:58' };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = () => new Promise(resolve => { finishOldLoad = resolve; });
+applyFilter = () => { renders.push(getRangeBounds(selectedRange)); };
+updateURL = () => {};
+(async () => {
+  const old = loadData();
+  global.fetch = async () => ({ json: async () => ({ all_models: [], generated_at: '2026-04-01 00:00:00' }) });
+  await setRange('prev-month');
+  finishOldLoad({ json: async () => ({ all_models: [], generated_at: '2026-03-31 23:59:59' }) });
+  await old;
+  console.log(JSON.stringify({ renders, date: rawData.generated_at, stopped: autoRefreshTimer === null }));
+})();
+""")
+        self.assertEqual(actual, {
+            "renders": [{"start": "2026-03-01", "end": "2026-03-31"}],
+            "date": "2026-04-01 00:00:00",
             "stopped": True,
         })
 
@@ -466,6 +524,29 @@ class TestDashboardRequests(unittest.TestCase):
                                      "Origin": "http://usage.example.test:9898"}, server.server_port)
             thread.join(5)
             self.assertEqual(status, 200)
+
+    def test_docker_bind_requires_loopback_host_and_same_post_origin(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_DOCKER": "1"}), \
+             dashboard.ThreadingHTTPServer(("0.0.0.0", 0), dashboard.DashboardHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+            thread.start()
+            try:
+                for method, route, host, origin, expected in (
+                    ("GET", "/", "external.example:9898", None, 403),
+                    ("GET", "/api/data", "127.0.0.1:9898", None, 200),
+                    ("GET", "/api/data", "localhost:9898", None, 200),
+                    ("GET", "/api/data", "[::1]:9898", None, 200),
+                    ("POST", "/api/rescan", "127.0.0.1:9898", "http://127.0.0.1:9999", 403),
+                    ("POST", "/api/rescan", "127.0.0.1:9898", "http://127.0.0.1:9898", 200),
+                ):
+                    with self.subTest(method=method, host=host, origin=origin):
+                        headers = {"Host": host}
+                        if origin:
+                            headers["Origin"] = origin
+                        self.assertEqual(self.request(method, route, headers, server.server_port)[0], expected)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_post_does_not_overlap_startup_or_another_post(self):
         for startup in (True, False):
