@@ -6,11 +6,12 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
-    _backfill_topics, _backfill_cache_1h, _meta_get, _meta_set,
+    _backfill_topics, _backfill_cache_1h, _ensure_column, _meta_get, _meta_set,
 )
 
 
@@ -1286,6 +1287,79 @@ class TestRepairUnknownProjects(unittest.TestCase):
         self.assertEqual(names["s-fixable"], "user/first")
         self.assertEqual(names["s-no-cwd"], "unknown")   # nothing to go on
         self.assertEqual(names["s-named"], "user/kept")  # never touched
+
+
+class TestScanFileBoundaries(unittest.TestCase):
+    def test_partial_final_line_is_ingested_once_after_completion(self):
+        for already_scanned in (False, True):
+            with self.subTest(already_scanned=already_scanned), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                transcript = root / "session.jsonl"
+                db = root / "usage.db"
+                initial = _make_assistant_record(message_id="first") + "\n"
+                second = _make_assistant_record(message_id="second")
+                transcript.write_bytes(initial.encode("utf-8"))
+
+                def scan_fixture():
+                    return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                if already_scanned:
+                    scan_fixture()
+                with transcript.open("ab") as f:
+                    f.write(second[:-5].encode("utf-8"))
+                before_partial_ns = transcript.stat().st_mtime_ns
+                os.utime(transcript, ns=(before_partial_ns, before_partial_ns + 2_000_000_000))
+                scan_fixture()
+                incomplete = transcript.stat()
+                if already_scanned:
+                    # The final JSON value is valid, but the writer has yet to terminate its line.
+                    with transcript.open("ab") as f:
+                        f.write(second[-5:].encode("utf-8"))
+                    os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
+                    scan_fixture()
+                conn = get_db(db)
+                try:
+                    partial_lines = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                    partial_turns = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+                finally:
+                    conn.close()
+
+                with transcript.open("ab") as f:
+                    f.write(("\r\n" if already_scanned else second[-5:] + "\r\n").encode("utf-8"))
+                os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
+                scan_fixture()
+                self.assertEqual(scan_fixture()["skipped"], 1)
+                conn = get_db(db)
+                try:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("SELECT lines FROM processed_files").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("SELECT turn_count FROM sessions").fetchone()[0], 2)
+                finally:
+                    conn.close()
+                self.assertEqual((partial_lines, partial_turns), (1, 1))
+
+    def test_add_column_ignores_only_a_concurrent_add_of_that_column(self):
+        with tempfile.TemporaryDirectory() as work:
+            db = Path(work) / "usage.db"
+            first = get_db(db)
+            second = get_db(db)
+            try:
+                first.execute("CREATE TABLE fixture (id INTEGER)")
+                proxy = mock.Mock()
+
+                def execute(sql):
+                    if sql.startswith("ALTER TABLE") and "usage_count" in sql:
+                        second.execute("ALTER TABLE fixture ADD COLUMN usage_count INTEGER")
+                    return first.execute(sql)
+
+                proxy.execute.side_effect = execute
+                self.assertFalse(_ensure_column(proxy, "fixture", "usage_count", "INTEGER"))
+                self.assertFalse(_ensure_column(first, "fixture", "usage_count", "INTEGER"))
+                with self.assertRaises(sqlite3.OperationalError):
+                    _ensure_column(first, "missing_table", "usage_count", "INTEGER")
+            finally:
+                first.close()
+                second.close()
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ def get_db(db_path=DB_PATH):
     # Ensure the parent directory exists — on a fresh install or CI runner
     # ~/.claude may not yet exist, and sqlite3.connect needs the parent dir.
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -85,7 +85,8 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS processed_files (
             path    TEXT PRIMARY KEY,
             mtime   REAL,
-            lines   INTEGER
+            lines   INTEGER,
+            size    INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS agents (
@@ -110,10 +111,8 @@ def init_db(conn):
         CREATE INDEX IF NOT EXISTS idx_agents_type ON agents(agent_type);
     """)
     # Add message_id column if upgrading from older schema
-    try:
-        conn.execute("SELECT message_id FROM turns LIMIT 1")
-    except sqlite3.OperationalError:
-        conn.execute("ALTER TABLE turns ADD COLUMN message_id TEXT")
+    _ensure_column(conn, "turns", "message_id", "TEXT")
+    _ensure_column(conn, "processed_files", "size", "INTEGER")
     # Subagent attribution columns (added in a later schema version)
     _ensure_column(conn, "turns", "is_subagent", "INTEGER DEFAULT 0")
     _ensure_column(conn, "turns", "agent_id", "TEXT")
@@ -146,7 +145,14 @@ def _ensure_column(conn, table, column, decl):
     """
     cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
     if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        except sqlite3.OperationalError as exc:
+            # The dashboard reader and startup scan can inspect the old schema
+            # together. The second ALTER is redundant once the first succeeds.
+            if str(exc).lower() != f"duplicate column name: {column.lower()}":
+                raise
+            return False
         return True
     return False
 
@@ -515,6 +521,13 @@ def upsert_agents(conn, agents):
         """, [(a["agent_id"], a["agent_type"]) for a in attributions])
 
 
+def _complete_lines(stream):
+    for line_number, line in enumerate(stream, 1):
+        if not line.endswith("\n"):
+            break
+        yield line_number, line
+
+
 def parse_jsonl_file(filepath):
     """Parse a JSONL file and return (session_metas, turns, agents, line_count).
 
@@ -529,8 +542,8 @@ def parse_jsonl_file(filepath):
     line_count = 0
 
     try:
-        with open(filepath, encoding="utf-8", errors="replace") as f:
-            for line_count, line in enumerate(f, 1):
+        with open(filepath, encoding="utf-8", errors="replace", newline="\n") as f:
+            for line_count, line in _complete_lines(f):
                 line = line.strip()
                 if not line:
                     continue
@@ -885,16 +898,17 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
 
     for filepath in jsonl_files:
         try:
-            mtime = os.path.getmtime(filepath)
+            stat = os.stat(filepath)
         except OSError:
             continue
 
         row = conn.execute(
-            "SELECT mtime, lines FROM processed_files WHERE path = ?",
+            "SELECT mtime, lines, size FROM processed_files WHERE path = ?",
             (filepath,)
         ).fetchone()
 
-        if row and abs(row["mtime"] - mtime) < 0.01:
+        # Size catches an appended newline even on filesystems with coarse mtimes.
+        if row and row["mtime"] == stat.st_mtime and row["size"] in (None, stat.st_size):
             skipped_files += 1
             continue
 
@@ -927,8 +941,8 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             line_count = 0
 
             try:
-                with open(filepath, encoding="utf-8", errors="replace") as f:
-                    for line_count, line in enumerate(f, 1):
+                with open(filepath, encoding="utf-8", errors="replace", newline="\n") as f:
+                    for line_count, line in _complete_lines(f):
                         if line_count <= old_lines:
                             continue
                         line = line.strip()
@@ -1052,9 +1066,9 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                 print(f"  Warning: {e}")
 
             if line_count <= old_lines:
-                # File didn't grow (mtime changed but no new content)
-                conn.execute("UPDATE processed_files SET mtime = ? WHERE path = ?",
-                             (mtime, filepath))
+                # The file changed without adding a complete line.
+                conn.execute("UPDATE processed_files SET mtime = ?, size = ? WHERE path = ?",
+                             (stat.st_mtime, stat.st_size, filepath))
                 conn.commit()
                 skipped_files += 1
                 continue
@@ -1073,9 +1087,9 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
 
         # Record file as processed (line_count already known from the single read)
         conn.execute("""
-            INSERT OR REPLACE INTO processed_files (path, mtime, lines)
-            VALUES (?, ?, ?)
-        """, (filepath, mtime, line_count))
+            INSERT OR REPLACE INTO processed_files (path, mtime, lines, size)
+            VALUES (?, ?, ?, ?)
+        """, (filepath, stat.st_mtime, line_count, stat.st_size))
         conn.commit()
 
     # Recompute session totals from actual turns in DB.
