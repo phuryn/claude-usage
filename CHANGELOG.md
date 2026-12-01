@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.9 — TBD
+
+### Dashboard / CLI
+
+- Grouped usage and applied date filters by local calendar day, including across daylight-saving changes.
+
 ## v1.5.8 — 2026-12-01
 
 ### Dashboard

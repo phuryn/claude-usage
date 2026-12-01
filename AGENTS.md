@@ -91,6 +91,8 @@ Pricing is duplicated in two places that **must stay in sync**:
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
 - `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
 
+Day buckets in the dashboard and CLI use the process's local time zone. Keep the dashboard's daily, hourly, session and subagent day keys aligned. The hourly chart applies its Local/UTC toggle to the hour after filtering by local day. Dashboard range bounds use the browser's calendar and assume it matches the server's.
+
 The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
 
 The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.

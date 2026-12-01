@@ -146,6 +146,7 @@ def cmd_today():
     conn = require_db()
     today = date.today().isoformat()
 
+    # Convert whole UTC seconds so older SQLite doesn't round across DST changes.
     rows = conn.execute("""
         SELECT
             COALESCE(model, 'unknown') as model,
@@ -156,7 +157,7 @@ def cmd_today():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (today,)).fetchall()
@@ -164,7 +165,7 @@ def cmd_today():
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
     """, (today,)).fetchone()
 
     subagent = conn.execute("""
@@ -172,7 +173,7 @@ def cmd_today():
             COUNT(*) as turns,
             SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) as tokens
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
           AND COALESCE(is_subagent, 0) = 1
     """, (today,)).fetchone()
 
@@ -221,7 +222,7 @@ def cmd_week():
 
     by_day_model = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
+            date(strftime('%s', timestamp), 'unixepoch', 'localtime') as day,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
@@ -230,7 +231,7 @@ def cmd_week():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
         GROUP BY day, model
     """, (start, end)).fetchall()
 
@@ -244,7 +245,7 @@ def cmd_week():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (start, end)).fetchall()
@@ -252,7 +253,7 @@ def cmd_week():
     sessions = conn.execute("""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
+        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
     """, (start, end)).fetchone()
 
     print()
@@ -315,8 +316,8 @@ def cmd_stats():
     session_info = conn.execute("""
         SELECT
             COUNT(*)                  as sessions,
-            MIN(first_timestamp)      as first,
-            MAX(last_timestamp)       as last
+            date(strftime('%s', MIN(first_timestamp)), 'unixepoch', 'localtime') as first_day,
+            date(strftime('%s', MAX(last_timestamp)), 'unixepoch', 'localtime') as last_day
         FROM sessions
     """).fetchone()
 
@@ -373,20 +374,22 @@ def cmd_stats():
     """).fetchone()
 
     # Daily average (last 30 days)
+    today = date.today()
+    start = today - timedelta(days=29)
     daily_avg = conn.execute("""
         SELECT
             AVG(daily_inp) as avg_inp,
             AVG(daily_out) as avg_out
         FROM (
             SELECT
-                substr(timestamp, 1, 10) as day,
+                date(strftime('%s', timestamp), 'unixepoch', 'localtime') as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out
             FROM turns
-            WHERE timestamp >= datetime('now', '-30 days')
+            WHERE day BETWEEN ? AND ?
             GROUP BY day
         )
-    """).fetchone()
+    """, (start.isoformat(), today.isoformat())).fetchone()
 
     # Build total cost across all models
     total_cost = sum(
@@ -399,8 +402,8 @@ def cmd_stats():
     print("  Claude Code Usage - All-Time Statistics")
     hr("=")
 
-    first_date = (session_info["first"] or "")[:10]
-    last_date = (session_info["last"] or "")[:10]
+    first_date = session_info["first_day"] or ""
+    last_date = session_info["last_day"] or ""
     print(f"  Period:           {first_date} to {last_date}")
     print(f"  Total sessions:   {session_info['sessions'] or 0:,}")
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")

@@ -60,9 +60,12 @@ def get_dashboard_data(db_path=DB_PATH):
     all_models = [r["model"] for r in model_rows]
 
     # ── Daily per-model, ALL history (client filters by range) ────────────────
+    # Pass whole UTC seconds to localtime: older SQLite can round a fractional
+    # timestamp across a DST transition when looking up its local offset.
+    # An empty day keeps undated usage in All Time without matching a range.
     daily_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)   as day,
+            COALESCE(date(strftime('%s', timestamp), 'unixepoch', 'localtime'), '') as day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -86,11 +89,11 @@ def get_dashboard_data(db_path=DB_PATH):
         "turns":          r["turns"] or 0,
     } for r in daily_rows]
 
-    # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
-    # Timestamps are ISO8601 UTC (e.g. "2026-04-08T09:30:00Z"); chars 12-13 = hour.
+    # ── Hourly per-day per-model (local day for ranges, UTC hour for toggle) ──
+    # Split UTC hours at local midnight even in zones with fractional offsets.
     hourly_rows = conn.execute("""
         SELECT
-            substr(timestamp, 1, 10)                  as day,
+            COALESCE(date(strftime('%s', timestamp), 'unixepoch', 'localtime'), '') as day,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
             SUM(output_tokens)                        as output,
@@ -115,7 +118,8 @@ def get_dashboard_data(db_path=DB_PATH):
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
             total_cache_read, total_cache_creation, total_cache_creation_1h,
-            model, turn_count, git_branch, topic
+            model, turn_count, git_branch, topic,
+            strftime('%Y-%m-%d %H:%M', strftime('%s', last_timestamp), 'unixepoch', 'localtime') as last_local
         FROM sessions
         ORDER BY last_timestamp DESC
     """).fetchall()
@@ -125,7 +129,7 @@ def get_dashboard_data(db_path=DB_PATH):
     breakdown_rows = conn.execute("""
         SELECT
             session_id,
-            substr(timestamp, 1, 10) as day,
+            COALESCE(date(strftime('%s', timestamp), 'unixepoch', 'localtime'), '') as day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
@@ -164,8 +168,9 @@ def get_dashboard_data(db_path=DB_PATH):
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
             "topic":         r["topic"] or "",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "last":          r["last_local"] or "",
+            "last_date":     (r["last_local"] or "")[:10],
+            "last_timestamp": r["last_timestamp"] or "",
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -190,7 +195,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     subagent_daily_rows = conn.execute(f"""
         SELECT
-            substr(t.timestamp, 1, 10)               as day,
+            COALESCE(date(strftime('%s', t.timestamp), 'unixepoch', 'localtime'), '') as day,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
             SUM(t.input_tokens)                      as input,
@@ -226,7 +231,7 @@ def get_dashboard_data(db_path=DB_PATH):
             t.agent_id                               as agent_id,
             {AGENT_TYPE_EXPR}                        as agent_type,
             COALESCE(NULLIF(t.model, ''), 'unknown') as model,
-            MIN(t.timestamp)                         as start_ts,
+            strftime('%Y-%m-%d %H:%M', strftime('%s', MIN(t.timestamp)), 'unixepoch', 'localtime') as start_local,
             SUM(t.input_tokens)                      as input,
             SUM(t.output_tokens)                     as output,
             SUM(t.cache_read_tokens)                 as cache_read,
@@ -249,8 +254,8 @@ def get_dashboard_data(db_path=DB_PATH):
         "agent_id":       r["agent_id"],
         "agent_type":     r["agent_type"],
         "model":          r["model"],
-        "start":          (r["start_ts"] or "")[:16].replace("T", " "),
-        "start_date":     (r["start_ts"] or "")[:10],
+        "start":          r["start_local"] or "",
+        "start_date":     (r["start_local"] or "")[:10],
         "input":          r["input"] or 0,
         "output":         r["output"] or 0,
         "cache_read":     r["cache_read"] or 0,
@@ -1258,6 +1263,10 @@ function sortSessions(sessions) {
     } else if (sessionSortCol === 'duration_min') {
       av = parseFloat(a.duration_min) || 0;
       bv = parseFloat(b.duration_min) || 0;
+    } else if (sessionSortCol === 'last') {
+      // Local wall times can repeat or go backwards when daylight saving ends.
+      av = a.last_timestamp;
+      bv = b.last_timestamp;
     } else {
       av = a[sessionSortCol] ?? 0;
       bv = b[sessionSortCol] ?? 0;
@@ -1365,10 +1374,8 @@ function applyFilter() {
       .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
   };
 
-  // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
-  const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  // Apply the same local-day range before projecting the UTC hours for display.
+  const hourlySrc = (rawData.hourly_by_model || []).filter(inRangeAndModel);
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Subagent breakdown by type (filtered by range + selected models)
