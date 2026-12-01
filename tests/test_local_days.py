@@ -74,8 +74,8 @@ with patch.object(cli, 'date', wraps=date) as clock:
 
         self.assertEqual([(r["day"], r["input"]) for r in data["daily_by_model"]],
                          [("2026-11-30", 100), ("2026-12-01", 200)])
-        self.assertEqual([(r["day"], r["hour"]) for r in data["hourly_by_model"]],
-                         [("2026-11-30", 22), ("2026-12-01", 23)])
+        self.assertEqual([(r["day"], r["hour"], r["local_hour"]) for r in data["hourly_by_model"]],
+                         [("2026-11-30", 22, 23), ("2026-12-01", 23, 0)])
         session = data["sessions_all"][0]
         self.assertEqual(session["session_id"], "after-midnight")
         self.assertEqual(session["last_date"], "2026-12-01")
@@ -126,6 +126,11 @@ with patch.object(cli, 'date', wraps=date) as clock:
                 self.assertEqual(session["last"], f"{day} {hour}")
         self.assertIn(("2026-11-30", 400),
                       [(r["day"], r["input"]) for r in data["daily_by_model"]])
+        hours = {(r["day"], r["hour"], r["local_hour"]) for r in data["hourly_by_model"]}
+        self.assertIn(("2026-03-08", 9, 1), hours)
+        self.assertIn(("2026-03-08", 10, 3), hours)
+        self.assertIn(("2026-11-01", 8, 1), hours)
+        self.assertIn(("2026-11-01", 9, 1), hours)
 
     def test_week_prints_exactly_seven_local_date_rows(self):
         self.add_turn("2026-11-23T22:59:59.999Z", 10, "before")
@@ -145,13 +150,31 @@ with patch.object(cli, 'date', wraps=date) as clock:
         self.assertRegex(output, r"TOTAL\s+turns=2\s+in=300\s")
         self.assertIn("Sessions this week:  2", output)
 
-    def test_stats_uses_local_period_and_thirty_local_days(self):
-        self.add_turn("2026-11-01T22:59:59.999Z", 400, "outside-window")
-        self.add_turn("2026-11-01T23:00:00.000Z", 100, "first-day")
-        self.add_turn("2026-11-02T12:00:00.123Z", 200, "first-day")
+    def test_hourly_splits_a_utc_hour_at_fractional_local_midnight(self):
+        self.add_turn("2026-11-30T18:29:59.999Z", 100, "before")
+        self.add_turn("2026-11-30T18:30:00.000Z", 200, "after")
+        data = self.dashboard("IST-5:30")
+        self.assertEqual(
+            [(r["day"], r["hour"], r["local_hour"], r["turns"]) for r in data["hourly_by_model"]],
+            [("2026-11-30", 18, 23, 1), ("2026-12-01", 18, 0, 1)],
+        )
+
+    def test_stats_uses_local_period_and_average_cutoff(self):
+        self.add_turn("2026-10-31T22:59:59.999Z", 400, "outside-window")
+        self.add_turn("2026-10-31T23:00:00.000Z", 100, "first-day")
+        self.add_turn("2026-11-01T12:00:00.123Z", 200, "first-day")
         self.add_turn("2026-11-30T23:30:00.123Z", 500, "last-day")
         output = self.cli(CENTRAL_EUROPE, "stats", "2026-12-01")
 
-        self.assertIn("Period:           2026-11-01 to 2026-12-01", output)
+        self.assertIn("Period:           2026-10-31 to 2026-12-01", output)
         self.assertIn("Total turns:      4", output)
         self.assertIn("Input:   400", output)
+
+    def test_submillisecond_timestamp_does_not_round_into_the_next_day(self):
+        self.add_turn("2026-11-30T22:59:59.999999Z", 100, "before")
+        self.add_turn("2026-11-30T23:00:00.000000Z", 200, "after")
+        data = self.dashboard(CENTRAL_EUROPE)
+        self.assertEqual([(r["day"], r["input"]) for r in data["daily_by_model"]],
+                         [("2026-11-30", 100), ("2026-12-01", 200)])
+        output = self.cli(CENTRAL_EUROPE, "today", "2026-12-01")
+        self.assertRegex(output, r"TOTAL\s+turns=1\s+in=200\s")

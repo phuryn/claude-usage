@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -56,13 +57,15 @@ const document = {
             projects = Path(work) / "projects"
             projects.mkdir()
             opus = json.loads(_make_assistant_record(
-                model="claude-opus-4-7", timestamp="2026-04-08T10:00:00Z",
+                model="claude-opus-4-7",
+                timestamp=datetime(2026, 4, 8, 12).astimezone(timezone.utc).isoformat(),
                 input_tokens=0, output_tokens=0, cache_read=0,
                 cache_creation=500_000, message_id="opus"))
             opus["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": 500_000}
             opus["gitBranch"] = "main"
             sonnet = _make_assistant_record(
-                model="claude-sonnet-4-6", timestamp="2026-04-09T10:00:00Z",
+                model="claude-sonnet-4-6",
+                timestamp=datetime(2026, 4, 9, 12).astimezone(timezone.utc).isoformat(),
                 input_tokens=1_000_000, output_tokens=0, cache_read=0,
                 cache_creation=0, message_id="sonnet")
             (projects / "session.jsonl").write_text(json.dumps(opus) + "\n" + sonnet + "\n",
@@ -110,6 +113,20 @@ console.log(JSON.stringify(results));
                     self.assertEqual(rows[0][-1], f"{cost:.4f}")
                 for markup in result["tables"]:
                     self.assertRegex(markup, rf"\${cost}[.,]0000")
+
+    def test_hourly_toggle_uses_the_stored_hour_for_each_mode(self):
+        actual = self.run_script(r"""
+localOffsetHours = () => -8;
+const rows = [
+  { day: "2026-11-01", hour: 7, local_hour: 0, turns: 1 },
+  { day: "2026-11-01", hour: 8, local_hour: 1, turns: 1 },
+  { day: "2026-11-01", hour: 9, local_hour: 1, turns: 1 },
+];
+const counts = mode => aggregateHourly(rows, mode).hours
+  .filter(h => h.totalTurns).map(h => [h.hour, h.totalTurns]);
+console.log(JSON.stringify({ local: counts('local'), utc: counts('utc') }));
+""")
+        self.assertEqual(actual, {"local": [[0, 1], [1, 2]], "utc": [[7, 1], [8, 1], [9, 1]]})
 
     def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
         actual = self.run_script(r"""

@@ -47,6 +47,18 @@ def get_db(db_path=DB_PATH):
     return conn
 
 
+def local_timestamp_sql(timestamp, pattern="%Y-%m-%d"):
+    """Build a local calendar expression for a stored ISO 8601 timestamp."""
+    # Strip fractional seconds before SQLite parses the instant. SQLite
+    # versions can round across midnight or across a DST offset change.
+    # Keep Z or the explicit offset following the fraction.
+    whole_second = (
+        f"CASE WHEN substr({timestamp}, 5, 1) = '-' THEN "
+        f"substr({timestamp}, 1, 19) || ltrim(substr({timestamp}, 20), '.0123456789') END"
+    )
+    return f"strftime('{pattern}', {whole_second}, 'localtime')"
+
+
 def init_db(conn):
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS sessions (

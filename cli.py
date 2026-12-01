@@ -14,7 +14,7 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime, date, timedelta
 
-from scanner import VERSION
+from scanner import VERSION, local_timestamp_sql
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
@@ -146,8 +146,8 @@ def cmd_today():
     conn = require_db()
     today = date.today().isoformat()
 
-    # Convert whole UTC seconds so older SQLite doesn't round across DST changes.
-    rows = conn.execute("""
+    local_day = local_timestamp_sql("timestamp")
+    rows = conn.execute(f"""
         SELECT
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as inp,
@@ -157,23 +157,23 @@ def cmd_today():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
+        WHERE {local_day} = ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (today,)).fetchall()
 
-    sessions = conn.execute("""
+    sessions = conn.execute(f"""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
+        WHERE {local_day} = ?
     """, (today,)).fetchone()
 
-    subagent = conn.execute("""
+    subagent = conn.execute(f"""
         SELECT
             COUNT(*) as turns,
             SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) as tokens
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') = ?
+        WHERE {local_day} = ?
           AND COALESCE(is_subagent, 0) = 1
     """, (today,)).fetchone()
 
@@ -220,9 +220,10 @@ def cmd_week():
     start = start_d.isoformat()
     end = today_d.isoformat()
 
-    by_day_model = conn.execute("""
+    local_day = local_timestamp_sql("timestamp")
+    by_day_model = conn.execute(f"""
         SELECT
-            date(strftime('%s', timestamp), 'unixepoch', 'localtime') as day,
+            {local_day} as day,
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as inp,
             SUM(output_tokens)         as out,
@@ -231,11 +232,11 @@ def cmd_week():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
+        WHERE day BETWEEN ? AND ?
         GROUP BY day, model
     """, (start, end)).fetchall()
 
-    by_model = conn.execute("""
+    by_model = conn.execute(f"""
         SELECT
             COALESCE(model, 'unknown') as model,
             SUM(input_tokens)          as inp,
@@ -245,15 +246,15 @@ def cmd_week():
             SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                   as turns
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
+        WHERE {local_day} BETWEEN ? AND ?
         GROUP BY model
         ORDER BY inp + out DESC
     """, (start, end)).fetchall()
 
-    sessions = conn.execute("""
+    sessions = conn.execute(f"""
         SELECT COUNT(DISTINCT session_id) as cnt
         FROM turns
-        WHERE date(strftime('%s', timestamp), 'unixepoch', 'localtime') BETWEEN ? AND ?
+        WHERE {local_day} BETWEEN ? AND ?
     """, (start, end)).fetchone()
 
     print()
@@ -313,11 +314,11 @@ def cmd_stats():
     conn = require_db()
 
     # Session-level info (count, date range)
-    session_info = conn.execute("""
+    session_info = conn.execute(f"""
         SELECT
             COUNT(*)                  as sessions,
-            date(strftime('%s', MIN(first_timestamp)), 'unixepoch', 'localtime') as first_day,
-            date(strftime('%s', MAX(last_timestamp)), 'unixepoch', 'localtime') as last_day
+            {local_timestamp_sql("MIN(first_timestamp)")} as first_day,
+            {local_timestamp_sql("MAX(last_timestamp)")} as last_day
         FROM sessions
     """).fetchone()
 
@@ -374,22 +375,21 @@ def cmd_stats():
     """).fetchone()
 
     # Daily average (last 30 days)
-    today = date.today()
-    start = today - timedelta(days=29)
-    daily_avg = conn.execute("""
+    start = date.today() - timedelta(days=30)
+    daily_avg = conn.execute(f"""
         SELECT
             AVG(daily_inp) as avg_inp,
             AVG(daily_out) as avg_out
         FROM (
             SELECT
-                date(strftime('%s', timestamp), 'unixepoch', 'localtime') as day,
+                {local_timestamp_sql("timestamp")} as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out
             FROM turns
-            WHERE day BETWEEN ? AND ?
+            WHERE day >= ?
             GROUP BY day
         )
-    """, (start.isoformat(), today.isoformat())).fetchone()
+    """, (start.isoformat(),)).fetchone()
 
     # Build total cost across all models
     total_cost = sum(
