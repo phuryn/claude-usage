@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.5.8 — TBD
+## v1.5.8 — 2026-12-01
 
 ### Dashboard
 
