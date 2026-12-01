@@ -440,15 +440,15 @@ def cmd_stats():
 
 def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, surface=None):
     import threading
-    import time
 
-    from dashboard import serve
+    from dashboard import RESCAN_LOCK, serve
 
     host = host or os.environ.get("HOST", "localhost")
     port = int(port or os.environ.get("PORT", "8080"))
 
-    # Bind and serve the port *first*, then scan in the background. A cold scan
-    # over a large ~/.claude/projects backlog can take well over a minute, and
+    # Keep the startup scan in a background thread so the server can bind and
+    # serve without waiting for a large ~/.claude/projects backlog, which can
+    # take well over a minute. This matters because
     # the VS Code extension kills the process if it doesn't answer /api/data
     # within ~10s (see vscode-extension/src/server-manager.ts). Serving up front
     # means the port is live immediately; the dashboard shows whatever's already
@@ -460,24 +460,24 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
     scan = cmd_scan
 
     def background_scan():
-        print("Scanning in the background...")
-        scan(projects_dir=projects_dir)
-        print("Background scan complete.")
+        with RESCAN_LOCK:
+            print("Scanning in the background...")
+            scan(projects_dir=projects_dir)
+            print("Background scan complete.")
 
     threading.Thread(target=background_scan, daemon=True).start()
 
     # Open a browser for users running this as a script (see README). The VS Code
     # extension passes --no-browser since it embeds the dashboard in a webview.
+    on_ready = None
     if not no_browser:
         import webbrowser
 
-        def open_browser():
-            time.sleep(1.0)
-            webbrowser.open(f"http://{host}:{port}")
+        def on_ready(url):
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
-        threading.Thread(target=open_browser, daemon=True).start()
-
-    serve(host=host, port=port, surface=surface)
+    serve(host=host, port=port, surface=surface,
+          projects_dirs=[projects_dir] if projects_dir else None, on_ready=on_ready)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

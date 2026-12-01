@@ -120,9 +120,9 @@ If none of those find anything, you'll get a friendly message in the sidebar —
 The extension only:
 - Reads local JSONL transcripts from `~/.claude/projects/` (and the Xcode coding-assistant directory on macOS, if present)
 - Runs a small HTTP server bound to `127.0.0.1` (localhost-only — never `0.0.0.0`) on a port the OS picks for you
-- Embeds that server's dashboard in a VS Code webview
+- Embeds that server's dashboard in a VS Code webview, which scans and refreshes every 30 seconds while the selected range includes today
 
-No data leaves your machine. No API calls. No telemetry.
+Usage data stays on your machine, and the extension sends no telemetry. The webview loads Chart.js from jsDelivr and checks its integrity.
 
 ---
 

@@ -10,15 +10,15 @@
 #
 # What this does:
 #   - Registers a task named "claude-usage weekly triage" that invokes
-#     `powershell.exe -File scripts\run-triage.ps1` weekly at the given
-#     day + time, running only when the user is logged in (Interactive
-#     logon — no stored password, no service account).
+#     `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-triage.ps1`
+#     weekly at the given day + time, running only when the user is logged in
+#     (Interactive logon — no stored password, no service account).
 #   - The runner script logs to logs/triage-<timestamp>.log and rotates.
 #
 # What this DOES NOT do:
 #   - Does not grant any new permissions. Claude Code's settings govern
 #     what the routine can do.
-#   - Does not push to main. Per /triage workflow, only DEV is pushed.
+#   - Reads open PRs and issues and writes a local classification report.
 
 [CmdletBinding()]
 param(
@@ -83,7 +83,7 @@ $task = New-ScheduledTask `
     -Trigger $trigger `
     -Settings $settings `
     -Principal $principal `
-    -Description "Run /triage on $RepoRoot every $DayOfWeek at $Time. Pushes DEV, never main."
+    -Description "Write a read-only GitHub triage report in $RepoRoot\logs every $DayOfWeek at $Time."
 
 Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
 

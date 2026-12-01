@@ -4,13 +4,18 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 > **Naming note.** This project *analyzes* Claude Code's local usage logs, so "Claude Code" below always refers to that product (the source of the JSONL data) — not to the agent reading this file. The agent working on the codebase is referred to as "the coding agent" or just "you".
 
+## How changes are made (maintainer's choices)
+
+- **Backlog work fixes only what is clearly wrong.** No new capabilities and no opinionated add-ons on top of a fix. A feature or a design change waits for the maintainer (Paweł, 2026-12-01: "Only errors. I don't need any new capabilities. Only what's clearly wrong without opinionated add-ons").
+- **Codex builds and reviews, as the installed product-engineering skills say**: `agent-teams:delegation` for the build brief, and `ai-shipping:independent-review` for the review loop and its Triage. Nothing in this repo overrides them, `.claude/commands/triage.md` included: where it describes its own build or review steps, the skills win (Paweł, 2026-12-01: "Changes and reviews should be made by Codex, according to those skills. Your repo shouldn't override that behavior").
+
 ## Project shape
 
 Three Python files, stdlib only, no `pip install` step. Python 3.8+.
 
 - [scanner.py](scanner.py) — parses Claude Code JSONL transcripts into a SQLite DB at `~/.claude/usage.db`.
 - [cli.py](cli.py) — terminal commands (`scan` / `today` / `week` / `stats` / `dashboard`).
-- [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA on `localhost:8080`.
+- [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA at `http://127.0.0.1:8080` by default.
 
 Use `python` on Windows, `python3` on macOS/Linux. Both work the same.
 
@@ -21,7 +26,7 @@ python cli.py scan                  # incremental scan (fast on re-run)
 python cli.py today                 # today's usage by model
 python cli.py week                  # last 7 days, per-day + by-model
 python cli.py stats                 # all-time stats
-python cli.py dashboard                          # scan + open http://localhost:8080
+python cli.py dashboard                          # scan + open http://127.0.0.1:8080
 python cli.py dashboard --host 0.0.0.0 --port 9000
 python cli.py scan --projects-dir PATH           # scan a custom transcripts dir
 # or via env vars:
@@ -54,7 +59,7 @@ By default the scanner walks both `~/.claude/projects/` and the Xcode coding-ass
 
 - **`turns`** — one row per assistant API response. The source of truth for tokens and per-model attribution.
 - **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
-- **`processed_files`** — incremental-scan tracking: `(path, mtime, lines)`. A file is skipped if its mtime matches; if it grew, only lines past the stored `lines` count are processed.
+- **`processed_files`** — incremental-scan tracking `(path, mtime, lines, size)`. Matching metadata skips the file. The cursor counts newline-terminated lines and a final line that parses as a complete JSON object. Reading stops after an unterminated line. File size detects appends even when the mtime stays the same.
 
 A conditional unique index on `turns.message_id` (where non-empty) lets `insert_turns` dedupe replays across rescans with `INSERT ... ON CONFLICT(message_id) DO UPDATE ... WHERE excluded.output_tokens > turns.output_tokens`: a replay is ignored, but a later record of a message first stored mid-stream replaces its partial counts. A query that should use that partial index must repeat its `WHERE` (`message_id IS NOT NULL AND message_id != ''`), or SQLite scans the table.
 
@@ -70,7 +75,7 @@ These three things will bite you if you don't know them:
 
 ### Cost calculation
 
-Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). Aggregating tokens first and applying a single price is wrong for sessions that span multiple models: sessions therefore carry a per-model `by_model` breakdown, priced by `sessionCost`.
+Costs are computed **per turn** (each turn knows its own model), then summed. This is true in both the CLI ([cli.py](cli.py) `calc_cost`) and the dashboard JS ([dashboard.py](dashboard.py) `calcCost` inside the embedded HTML). The dashboard filters session usage by day and model, then prices the matching usage through `sessionCost`.
 
 Cache writes come in two prices: the 5-minute lifetime at `cache_write` (1.25× input) and the 1-hour lifetime at 2× input. `turns.cache_creation_1h_tokens` holds the 1-hour share of `cache_creation_tokens`; every row the dashboard prices carries it as `cache_creation_1h`. In the dashboard, price rows through `rowCost(row)` / `sessionCost(session)`, never by passing token fields to `calcCost` by hand — that is how the 1-hour share was dropped at most call sites before v1.5.7.
 
@@ -84,9 +89,11 @@ Pricing is duplicated in two places that **must stay in sync**:
 
 `http.server.BaseHTTPRequestHandler`-based, two endpoints:
 - `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
-- `POST /api/rescan` → deletes the DB and runs a full rescan. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work — scan's default arg values are frozen at def time, so don't switch to bare defaults.
+- `POST /api/rescan` → incrementally scans new or changed transcripts. The startup scan and rescan requests share a lock. A request during a scan returns `{"busy": true}`. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work. An explicitly configured `--projects-dir` takes precedence over the default directories.
 
-The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from CDN.
+The dashboard posts a rescan before its 30-second refresh when the range includes today. On loopback binds, requests require a loopback `Host` and browser rescans require the dashboard's own origin. Direct HTTP clients can omit `Origin`.
+
+The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.
 
 Client-side UI state (collapsed sections, the 24h update-check cache) is kept in **`localStorage`**, which is keyed by the page's origin. In the VS Code extension the dashboard is embedded as an **iframe at `http://127.0.0.1:<port>/`**, so that state only survives a window reload if the port is stable. The extension therefore remembers the last port in `workspaceState` and reuses it when it's still free (`resolveStablePort` in [vscode-extension/src/port-allocator.ts](vscode-extension/src/port-allocator.ts)) — don't revert that to a fresh `pickFreePort` every launch, or the panel silently loses its state each reload.
 
@@ -122,7 +129,7 @@ Only claim review when it actually happened. (Convention shared with the sibling
 [SemVer](https://semver.org/). **`CHANGELOG.md` is the canonical version reference**; tags are a projection of it, created automatically.
 
 The release flow:
-1. While work accumulates on `DEV`, the `## vX.Y.Z — TBD` heading at the top of `CHANGELOG.md` collects bullets. (For automated triage runs, see the routine note below.)
+1. While work accumulates on `DEV`, the `## vX.Y.Z — TBD` heading at the top of `CHANGELOG.md` collects bullets.
 2. When the maintainer is ready to release, they finalize the heading (`TBD` → today's date), **bump both `scanner.VERSION` and `vscode-extension/package.json`'s `version` to match the CHANGELOG version** (all three ship in lockstep — the extension bundles the Python sources, and `scanner.VERSION` is the runtime version reported by `cli.py --version` and the dashboard footer since the CHANGELOG isn't bundled into the `.vsix`), **run [`scripts/bump-formula.sh`](scripts/bump-formula.sh) on `DEV` to repoint the Homebrew formula at the previous release's tag tarball** (see "Homebrew formula and self-referential SHA" below — this is a plain `DEV` commit that reaches brew users via this same merge, so it never touches `main` directly), merge `DEV → main` with `merge --no-ff` (so the release boundary is visible in `git log main`), and push `main`. A parity test (`tests/test_version.py`) fails the suite if the three drift, so in practice they're bumped together on `DEV` when the version heading is written.
 3. [`.github/workflows/tag-on-merge.yml`](.github/workflows/tag-on-merge.yml) fires on the push, sees the new `## vX.Y.Z` heading in the CHANGELOG diff, and:
    - creates a lightweight tag at the merge commit (**no `git tag` step for the maintainer**), then
@@ -167,7 +174,7 @@ Format rules the workflow relies on:
 
 **The TBD → date rule is the only step a human must remember at release time.** If you forget, the workflow still tags correctly, but the CHANGELOG entry on main reads `## v1.1.3 — TBD` forever. Fix-up commit can correct it, but it'll feel sloppy.
 
-Patch (`Z` increments) is the default for any release. Bump minor (`Y`) when a non-breaking user-visible feature lands (e.g. Today range button shipping alone would have been a minor in a different world). Bump major (`X`) only on breaking changes — there have been none and likely won't be soon. There's no automation around picking the right bump; the maintainer (or `/triage`) decides when writing the CHANGELOG heading on `DEV`.
+Patch (`Z` increments) is the default for any release. Bump minor (`Y`) when a non-breaking user-visible feature lands (e.g. Today range button shipping alone would have been a minor in a different world). Bump major (`X`) only on breaking changes — there have been none and likely won't be soon. The maintainer decides the bump when writing the CHANGELOG heading on `DEV`.
 
 ### Homebrew formula and self-referential SHA
 
@@ -181,8 +188,6 @@ Now that the auto-tag workflow exists, formula bumps use the tag-tarball URL (`a
 
 ## Weekly triage routine
 
-The repo has a self-contained slash command at [.claude/commands/triage.md](.claude/commands/triage.md) that automates the weekly PR/issue cleanup we used to ship v1.1.0: classify open items with Codex, merge no-brainers to DEV preserving authorship, run tests, close duplicates / scope-violations with friendly messages, bump CHANGELOG by patch, push DEV. **The routine never pushes to `main`** — release decisions stay with the maintainer.
+[The weekly triage routine](.claude/commands/triage.md) reads open GitHub PRs and issues and local `DEV` history, then writes a classification report under `logs/triage-*.log`. The runner passes the snapshot as data to a classifier with no tools. The maintainer acts on the report in an interactive session.
 
-Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). Logs go to `logs/triage-*.log`.
-
-If you're working on this repo and want to invoke the routine ad-hoc, just type `/triage` in Claude Code. Hard safety rails (test-passing gates, no security-sensitive auto-merges, no scope-changing merges, Codex sign-off required on closures) live inside `triage.md`.
+Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). To run the report on demand, use `/triage` in Claude Code or run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-triage.ps1` from the repository root.

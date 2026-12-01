@@ -1,0 +1,374 @@
+"""Exercise the dashboard's shipped JavaScript and local HTTP entry points."""
+
+import http.client
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from html.parser import HTMLParser
+from pathlib import Path
+from unittest import mock
+
+import cli
+import dashboard
+import scanner
+from test_scanner import _make_assistant_record
+
+
+class TestDashboardScript(unittest.TestCase):
+    def run_script(self, script):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        source = re.search(r"<script>\n(.*?)(?=\ninitFooterMeta\(\);)",
+                           dashboard.HTML_TEMPLATE, re.S).group(1)
+        harness = r"""
+const elements = {};
+const Chart = { defaults: { plugins: { tooltip: { callbacks: {} } } } };
+const window = { location: { search: '' }, matchMedia: () => ({ matches: false }) };
+const document = {
+  addEventListener() {},
+  getElementById(id) { return elements[id] ||= {}; },
+  querySelectorAll() { return []; },
+  createElement() {
+    return { get innerHTML() {
+      return this.textContent.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }};
+  },
+};
+"""
+        result = subprocess.run([node, "-"], input=harness + source + "\n" + script,
+                                capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_tables_and_exports_use_same_filtered_usage_as_estimated_cost(self):
+        with tempfile.TemporaryDirectory() as work:
+            projects = Path(work) / "projects"
+            projects.mkdir()
+            opus = json.loads(_make_assistant_record(
+                model="claude-opus-4-7", timestamp="2026-04-08T10:00:00Z",
+                input_tokens=0, output_tokens=0, cache_read=0,
+                cache_creation=500_000, message_id="opus"))
+            opus["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": 500_000}
+            opus["gitBranch"] = "main"
+            sonnet = _make_assistant_record(
+                model="claude-sonnet-4-6", timestamp="2026-04-09T10:00:00Z",
+                input_tokens=1_000_000, output_tokens=0, cache_read=0,
+                cache_creation=0, message_id="sonnet")
+            (projects / "session.jsonl").write_text(json.dumps(opus) + "\n" + sonnet + "\n",
+                                                    encoding="utf-8")
+            db = Path(work) / "usage.db"
+            scanner.scan(projects_dirs=[projects], db_path=db, verbose=False)
+            data = dashboard.get_dashboard_data(db)
+
+        actual = self.run_script("rawData = " + json.dumps(data) + r""";
+const results = [];
+let stats, exports;
+renderStats = value => { stats = value; };
+renderDailyChart = renderHourlyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+downloadCSV = (name, header, rows) => { exports[name] = rows; };
+for (const [models, bounds] of [
+  [["claude-opus-4-7"], {}],
+  [["claude-sonnet-4-6"], {}],
+  [rawData.all_models, { start: "2026-04-08", end: "2026-04-08" }],
+  [rawData.all_models, { start: "2026-04-09", end: "2026-04-09" }],
+  [["claude-sonnet-4-6"], { start: "2026-04-08", end: "2026-04-09" }],
+]) {
+  selectedModels = new Set(models);
+  getRangeBounds = () => bounds;
+  exports = {};
+  applyFilter();
+  exportSessionsCSV(); exportProjectsCSV(); exportProjectBranchCSV();
+  results.push({ stats, exports, tables: ['sessions', 'project-cost', 'project-branch-cost']
+    .map(id => elements[id + '-body'].innerHTML) });
+}
+console.log(JSON.stringify(results));
+""")
+        expected = [(5, 0, 500000), (3, 1000000, 0), (5, 0, 500000),
+                    (3, 1000000, 0), (3, 1000000, 0)]
+        self.assertEqual(len(actual), len(expected))
+        for result, (cost, inp, cache) in zip(actual, expected):
+            with self.subTest(cost=cost, input_tokens=inp):
+                self.assertEqual(result["stats"]["cost"], cost)
+                self.assertEqual(result["stats"]["sessions"], 1)
+                self.assertEqual(set(result["exports"]), {"sessions", "projects", "projects_by_branch"})
+                for rows in result["exports"].values():
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0][-6], 1)
+                    self.assertEqual(rows[0][-5], inp)
+                    self.assertEqual(rows[0][-2], cache)
+                    self.assertEqual(rows[0][-1], f"{cost:.4f}")
+                for markup in result["tables"]:
+                    self.assertRegex(markup, rf"\${cost}[.,]0000")
+
+    def test_refresh_tick_scans_before_loading_and_skips_overlapping_ticks(self):
+        actual = self.run_script(r"""
+const events = [];
+let tick, finishScan;
+global.setInterval = (callback, delay) => { tick = callback; events.push(delay); };
+global.fetch = (url, options) => {
+  events.push([url, options.method]);
+  return new Promise(resolve => { finishScan = resolve; });
+};
+loadData = async () => { events.push('load'); };
+scheduleAutoRefresh();
+(async () => {
+  const first = tick();
+  if (events.includes('load')) events.push('loaded too soon');
+  await tick();
+  if (finishScan) finishScan();
+  await first;
+  console.log(JSON.stringify(events));
+})();
+""")
+        self.assertEqual(actual, [30000, ["/api/rescan", "POST"], "load", "load"])
+
+    def test_refresh_updates_model_choices_without_resetting_explicit_filter(self):
+        actual = self.run_script(r"""
+let models = ['claude-opus-4-7'];
+global.fetch = async () => ({ json: async () => ({ all_models: models }) });
+applyFilter = () => {};
+(async () => {
+  await loadData();
+  models.push('claude-sonnet-4-6');
+  await loadData();
+  const defaultSelection = [...selectedModels];
+  window.location.search = '?models=';
+  selectedModels.clear();
+  models.push('claude-haiku-4-5');
+  await loadData();
+  console.log(JSON.stringify({ defaultSelection, selection: [...selectedModels], options: allModelsList }));
+})();
+""")
+        self.assertEqual(actual, {"defaultSelection": ["claude-opus-4-7", "claude-sonnet-4-6"],
+                                  "selection": [],
+                                  "options": ["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"]})
+
+    def test_transcript_labels_round_trip_through_html_and_attributes(self):
+        markup = self.run_script(r"""
+const label = 'Release "draft" & <notes>';
+buildFilterUI([label]);
+const usage = { input: 1, output: 1, cache_read: 0, cache_creation: 0, turns: 1 };
+renderSessionsTable([{ ...usage, session_id: 'session', project: label, topic: label,
+  last: '2026-04-08', model: label, duration_min: 1 }]);
+renderTopDispatches([{ ...usage, agent_type: label, model: label,
+  start: '2026-04-08', tool_uses: label, duration_ms: 10 }]);
+console.log(JSON.stringify(['model-checkboxes', 'sessions-body', 'dispatches-body']
+  .map(id => elements[id].innerHTML)));
+""")
+
+        class Capture(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+                self.content = []
+
+            def handle_starttag(self, tag, attrs):
+                self.tags.append((tag, dict(attrs)))
+
+            def handle_data(self, text):
+                self.content.append(text)
+
+        parsed = [Capture() for _ in markup]
+        for parser, snippet in zip(parsed, markup):
+            parser.feed(snippet)
+        label = 'Release "draft" & <notes>'
+        with self.subTest(surface="model filter"):
+            attrs = dict(parsed[0].tags)
+            self.assertEqual(attrs["label"]["title"], label)
+            self.assertEqual(attrs["label"]["data-model"], label)
+            self.assertEqual(attrs["input"]["value"], label)
+        with self.subTest(surface="session title"):
+            titles = [attrs["title"] for _, attrs in parsed[1].tags if "title" in attrs]
+            self.assertEqual(titles, [label])
+            self.assertIn(label, parsed[1].content)
+        with self.subTest(surface="dispatch tool count"):
+            self.assertNotIn("notes", dict(parsed[2].tags))
+            self.assertEqual(parsed[2].content.count(label), 3)
+
+
+class TestDashboardRequests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.projects = self.work / "projects"
+        self.projects.mkdir()
+        self.db = self.work / "usage.db"
+        for patch in (mock.patch.object(dashboard, "DB_PATH", self.db),
+                      mock.patch.object(scanner, "DEFAULT_PROJECTS_DIRS", [self.projects])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.server = dashboard.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.DashboardHandler)
+        self.addCleanup(self.server.server_close)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+
+    def request(self, method, path, headers=None, port=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=5)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_loopback_requires_local_host_and_same_post_origin(self):
+        for method, path, headers, expected in (
+            ("GET", "/api/data", {"Host": "usage.example.test"}, 403),
+            ("GET", "/", {"Host": f"localhost:{self.port}"}, 200),
+            ("POST", "/api/rescan", {"Origin": "https://example.test"}, 403),
+            ("POST", "/api/rescan", {"Origin": f"http://127.0.0.1:{self.port + 1}"}, 403),
+            ("POST", "/api/rescan", {"Origin": "null"}, 403),
+            ("POST", "/api/rescan", {"Sec-Fetch-Site": "cross-site"}, 403),
+            ("POST", "/api/rescan", {"Origin": f"http://127.0.0.1:{self.port}"}, 200),
+            ("POST", "/api/rescan", {"Host": f"localhost:{self.port}",
+                                     "Origin": f"http://localhost:{self.port}"}, 200),
+        ):
+            with self.subTest(method=method, headers=headers):
+                self.assertEqual(self.request(method, path, headers)[0], expected)
+
+    def test_wildcard_bind_accepts_lan_hostname(self):
+        with dashboard.ThreadingHTTPServer(("0.0.0.0", 0), dashboard.DashboardHandler) as server:
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            status, _ = self.request("POST", "/api/rescan", {"Host": "usage.example.test:9898",
+                                     "Origin": "http://usage.example.test:9898"}, server.server_port)
+            thread.join(5)
+            self.assertEqual(status, 200)
+
+    def test_post_does_not_overlap_startup_or_another_post(self):
+        for startup in (True, False):
+            with self.subTest(startup=startup):
+                entered = threading.Event()
+                release = threading.Event()
+                done = threading.Event()
+                scan_threads = []
+                result = {"new": 0, "updated": 0, "skipped": 0}
+
+                def slow_scan(**kwargs):
+                    scan_threads.append(threading.current_thread())
+                    entered.set()
+                    release.wait(5)
+                    done.set()
+                    return result
+
+                def check_busy():
+                    self.assertTrue(entered.wait(5))
+                    status, payload = self.request("POST", "/api/rescan")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(payload), {"busy": True})
+
+                if startup:
+                    with mock.patch.object(cli, "cmd_scan", side_effect=slow_scan), \
+                         mock.patch.object(scanner, "scan", return_value=result) as rescan, \
+                         mock.patch.object(dashboard, "serve", side_effect=lambda **kwargs: check_busy()):
+                        try:
+                            cli.cmd_dashboard(no_browser=True)
+                        finally:
+                            release.set()
+                            self.assertTrue(done.wait(5))
+                            scan_threads[0].join(5)
+                        rescan.assert_not_called()
+                else:
+                    calls = []
+
+                    def first_scan(**kwargs):
+                        calls.append(kwargs)
+                        return slow_scan(**kwargs) if len(calls) == 1 else result
+
+                    with mock.patch.object(scanner, "scan", side_effect=first_scan):
+                        thread = threading.Thread(target=self.request, args=("POST", "/api/rescan"))
+                        thread.start()
+                        try:
+                            check_busy()
+                        finally:
+                            release.set()
+                            thread.join(6)
+                    self.assertEqual(len(calls), 1)
+
+    def test_cli_rescan_keeps_custom_projects_dir(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        script = """
+import sys
+from pathlib import Path
+import cli, dashboard, scanner
+scanner.DEFAULT_PROJECTS_DIRS = [Path(sys.argv[1])]
+sys.argv = ['cli.py', 'dashboard', '--no-browser', '--port', sys.argv[2],
+            '--projects-dir', sys.argv[3]]
+cli.main()
+"""
+        custom = self.work / "custom"
+        custom.mkdir()
+        self.projects.joinpath("default.jsonl").write_text(
+            _make_assistant_record(session_id="default") + "\n", encoding="utf-8")
+        custom.joinpath("start.jsonl").write_text(_make_assistant_record(session_id="start") + "\n",
+                                                 encoding="utf-8")
+        with subprocess.Popen([sys.executable, "-c", script, str(self.projects), str(port), str(custom)],
+                              env={**os.environ, "CLAUDE_USAGE_DB": str(self.db)},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        _, payload = self.request("GET", "/api/data", port=port)
+                        if json.loads(payload).get("sessions_all"):
+                            break
+                    except (OSError, http.client.HTTPException):
+                        pass
+                    self.assertIsNone(process.poll(), "dashboard process exited before startup")
+                    time.sleep(0.02)
+                else:
+                    self.fail("startup scan did not appear in /api/data")
+                custom.joinpath("next.jsonl").write_text(_make_assistant_record(session_id="next") + "\n",
+                                                        encoding="utf-8")
+                while time.monotonic() < deadline:
+                    status, payload = self.request("POST", "/api/rescan", port=port)
+                    self.assertEqual(status, 200)
+                    if not json.loads(payload).get("busy"):
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("rescan stayed busy after startup")
+                _, payload = self.request("GET", "/api/data", port=port)
+                ids = {s["session_id"] for s in json.loads(payload)["sessions_all"]}
+                self.assertEqual(ids, {"start", "next"})
+            finally:
+                process.terminate()
+
+    def test_default_browser_and_printed_urls_use_the_ipv4_listener(self):
+        urls = []
+        output = io.StringIO()
+        browser_opened = threading.Event()
+
+        def remember(url):
+            urls.append(url)
+            browser_opened.set()
+
+        with mock.patch.object(cli, "cmd_scan"), mock.patch("time.sleep"), \
+             mock.patch("webbrowser.open", side_effect=remember), \
+             mock.patch.object(dashboard.ThreadingHTTPServer, "serve_forever",
+                               side_effect=lambda: browser_opened.wait(5)), redirect_stdout(output):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            cli.cmd_dashboard(host="localhost", port=port)
+            self.assertTrue(browser_opened.is_set())
+        expected = f"http://127.0.0.1:{port}"
+        self.assertEqual(urls, [expected])
+        self.assertIn(expected, output.getvalue())

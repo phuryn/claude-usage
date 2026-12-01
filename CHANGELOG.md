@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.5.8 — 2026-12-01
+
+### Dashboard
+
+- Matched the project, branch and session tables and their CSV exports to Est. Cost under model and date filters, including mixed-model sessions that span several days.
+- Made the 30-second refresh scan for new usage, shared a lock with startup and manual scans, and kept all dashboard rescans on the configured transcript directory (#157, thanks @Lyazid21).
+- Opened the dashboard on its IPv4 listener to avoid an empty response on macOS. For users moving from `localhost` to `127.0.0.1`, the new origin resets collapsed sections and the update-check cache once (#168, thanks @q0821).
+- Escaped transcript text in dashboard attributes and table cells.
+- Restricted loopback requests to loopback Host headers and same-origin browser rescans.
+- Added Subresource Integrity to the pinned Chart.js download.
+
+### Scanner
+
+- Deferred unfinished transcript tails and preserved complete JSON records at end of file without a trailing newline.
+- Made simultaneous schema upgrades harmless when two connections add the same column.
+
+### Packaging
+
+- Published the Docker dashboard on host loopback only.
+- Required an explicit VSIX for Open VSX and passed the token in the child process environment.
+- Made the marketplace publisher executable and excluded `.env` from extension packages.
+
+### Project / docs
+
+- Made weekly GitHub triage a read-only classification report stored locally.
+- Corrected the dashboard documentation to describe incremental rescans.
+
 ## v1.5.7 — 2026-12-01
 
 ### Pricing

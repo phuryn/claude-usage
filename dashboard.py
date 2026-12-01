@@ -2,9 +2,12 @@
 dashboard.py - Local web dashboard served on localhost:8080.
 """
 
+import ipaddress
 import json
 import os
+import re
 import sqlite3
+import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
@@ -22,17 +25,17 @@ DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usag
 # the version (VS Code updates the extension itself, and a GitHub-release check
 # would misfire there because the Marketplace publish lags the GitHub release).
 SURFACE = "web"
+RESCAN_LOCK = threading.Lock()
 
 
 def get_dashboard_data(db_path=DB_PATH):
     if not db_path.exists():
         return {"error": "Database not found. Run: python cli.py scan"}
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     # The dashboard reads while a background scan may be committing (cmd_dashboard
     # serves first, scans in a background thread; /api/rescan scans in-process too).
     # Wait briefly for write locks instead of raising "database is locked".
-    conn.execute("PRAGMA busy_timeout = 5000")
     conn.row_factory = sqlite3.Row
     # Ensure the schema is current before querying. cmd_dashboard binds and serves
     # *before* its background scan runs init_db, so on the first load after an
@@ -42,6 +45,8 @@ def get_dashboard_data(db_path=DB_PATH):
     # init_db is idempotent (CREATE ... IF NOT EXISTS + additive column checks),
     # so this is a cheap no-op once migrated.
     init_db(conn)
+    # Keep the totals and session breakdown on the same database snapshot.
+    conn.execute("BEGIN")
 
     # ── All models (for filter UI) ────────────────────────────────────────────
     # GROUP BY uses the normalised expression too so NULL and '' don't end up
@@ -115,32 +120,34 @@ def get_dashboard_data(db_path=DB_PATH):
         ORDER BY last_timestamp DESC
     """).fetchall()
 
-    # Per-session, per-model token breakdown — pricing a session's total tokens
-    # at its single primary model overbills sub-agent turns run on a cheaper
-    # model. This lets the client price each model's share separately.
+    # Use the same days and model ids as daily_by_model, so filtering sessions
+    # and pricing their turns preserves the totals in the overview.
     breakdown_rows = conn.execute("""
         SELECT
             session_id,
+            substr(timestamp, 1, 10) as day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
             SUM(cache_read_tokens)     as cache_read,
             SUM(cache_creation_tokens) as cache_creation,
-            SUM(cache_creation_1h_tokens) as cache_creation_1h
+            SUM(cache_creation_1h_tokens) as cache_creation_1h,
+            COUNT(*) as turns
         FROM turns
-        GROUP BY session_id, COALESCE(NULLIF(model, ''), 'unknown')
+        GROUP BY session_id, day, COALESCE(NULLIF(model, ''), 'unknown')
     """).fetchall()
 
     session_breakdown = {}
+    session_daily = {}
     for r in breakdown_rows:
-        session_breakdown.setdefault(r["session_id"], []).append({
-            "model":          r["model"],
-            "input":          r["input"] or 0,
-            "output":         r["output"] or 0,
-            "cache_read":     r["cache_read"] or 0,
-            "cache_creation": r["cache_creation"] or 0,
-            "cache_creation_1h": r["cache_creation_1h"] or 0,
-        })
+        session_id, model = r["session_id"], r["model"]
+        by_model = session_breakdown.setdefault(session_id, {})
+        model_totals = by_model.setdefault(model, {"model": model})
+        daily = {"day": r["day"], "model": model, "turns": r["turns"]}
+        for field in ("input", "output", "cache_read", "cache_creation", "cache_creation_1h"):
+            daily[field] = r[field] or 0
+            model_totals[field] = model_totals.get(field, 0) + daily[field]
+        session_daily.setdefault(session_id, []).append(daily)
 
     sessions_all = []
     for r in session_rows:
@@ -167,7 +174,8 @@ def get_dashboard_data(db_path=DB_PATH):
             "cache_read":    r["total_cache_read"] or 0,
             "cache_creation": r["total_cache_creation"] or 0,
             "cache_creation_1h": r["total_cache_creation_1h"] or 0,
-            "by_model":      session_breakdown.get(r["session_id"], []),
+            "by_model":      list(session_breakdown.get(r["session_id"], {}).values()),
+            "by_day_model":  session_daily.get(r["session_id"], []),
         })
 
     # ── Subagent breakdown by type, by day & model ────────────────────────────
@@ -273,7 +281,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Claude Code Usage Dashboard</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
+        integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g"
+        crossorigin="anonymous"></script>
 <script>window.APP_CONFIG = __APP_CONFIG_JSON__;</script>
 <style>
   :root {
@@ -671,9 +681,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 // ── Helpers ────────────────────────────────────────────────────────────────
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = String(s);
-  return d.innerHTML;
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 // ── State ──────────────────────────────────────────────────────────────────
@@ -806,7 +815,7 @@ function isBillable(model) {
 
 function getPricing(model) {
   if (!model) return null;
-  if (PRICING[model]) return PRICING[model];
+  if (Object.prototype.hasOwnProperty.call(PRICING, model)) return PRICING[model];
   // Longest key the id starts with, ending at a boundary: handles date-suffixed
   // ids, keeps 'claude-sonnet-5-5-...' off the shorter 'claude-sonnet-5' key,
   // and keeps 'claude-fable-5-20260601' (Fable 5 + date) off 'claude-fable-5-2'.
@@ -929,7 +938,9 @@ const AGENT_TYPE_COLORS = {
   'auto-compact':      '#A88B6A',
   'unknown':           '#4F4F50',
 };
-function colorForAgentType(t) { return AGENT_TYPE_COLORS[t] || '#7FA98C'; }
+function colorForAgentType(t) {
+  return Object.prototype.hasOwnProperty.call(AGENT_TYPE_COLORS, t) ? AGENT_TYPE_COLORS[t] : '#7FA98C';
+}
 function fmtDuration(ms) {
   if (!ms || ms < 0) return '—';
   const s = Math.round(ms / 1000);
@@ -1086,7 +1097,7 @@ function shortModelName(m) {
 
 function readURLModels(allModels) {
   const param = new URLSearchParams(window.location.search).get('models');
-  if (!param) {
+  if (param === null) {
     const billable = allModels.filter(m => isBillable(m));
     // Fallback: if the user only has non-billable / unknown models (e.g. all
     // local-LLM runs), default to all models so the dashboard isn't blank.
@@ -1263,13 +1274,12 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range
-  const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  const inRangeAndModel = r =>
+    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end);
+  const filteredDaily = rawData.daily_by_model.filter(inRangeAndModel);
 
   // Daily chart: aggregate by day
-  const dailyMap = {};
+  const dailyMap = Object.create(null);
   for (const r of filteredDaily) {
     if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
     const d = dailyMap[r.day];
@@ -1282,7 +1292,7 @@ function applyFilter() {
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
   // By model: aggregate tokens + turns from daily data
-  const modelMap = {};
+  const modelMap = Object.create(null);
   for (const r of filteredDaily) {
     if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, turns: 0, sessions: 0 };
     const m = modelMap[r.model];
@@ -1294,20 +1304,24 @@ function applyFilter() {
     m.turns          += r.turns;
   }
 
-  // Filter sessions by model + date range
-  const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && (!start || s.last_date >= start) && (!end || s.last_date <= end)
-  );
-
-  // Add session counts into modelMap
-  for (const s of filteredSessions) {
-    if (modelMap[s.model]) modelMap[s.model].sessions++;
+  const filteredSessions = [];
+  for (const session of rawData.sessions_all) {
+    const usage = session.by_day_model.filter(inRangeAndModel);
+    if (!usage.length) continue;
+    const models = new Set(usage.map(r => r.model));
+    const row = { ...session, by_model: usage };
+    if (!models.has(row.model)) row.model = sortedModels(models)[0];
+    for (const field of ['input', 'output', 'cache_read', 'cache_creation', 'cache_creation_1h', 'turns']) {
+      row[field] = usage.reduce((sum, r) => sum + r[field], 0);
+    }
+    for (const model of models) modelMap[model].sessions++;
+    filteredSessions.push(row);
   }
 
   const byModel = Object.values(modelMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
   // By project: aggregate from filtered sessions
-  const projMap = {};
+  const projMap = Object.create(null);
   for (const s of filteredSessions) {
     if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
     const p = projMap[s.project];
@@ -1322,9 +1336,9 @@ function applyFilter() {
   const byProject = Object.values(projMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
   // By project+branch: aggregate from filtered sessions
-  const projBranchMap = {};
+  const projBranchMap = Object.create(null);
   for (const s of filteredSessions) {
-    const key = s.project + '\x00' + (s.branch || '');
+    const key = JSON.stringify([s.project, s.branch]);
     if (!projBranchMap[key]) projBranchMap[key] = { project: s.project, branch: s.branch || '', input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
     const pb = projBranchMap[key];
     pb.input          += s.input;
@@ -1358,7 +1372,7 @@ function applyFilter() {
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Subagent breakdown by type (filtered by range + selected models)
-  const subagentTypeMap = {};
+  const subagentTypeMap = Object.create(null);
   for (const r of (rawData.subagent_by_type || [])) {
     if (!selectedModels.has(r.model)) continue;
     if (start && r.day < start) continue;
@@ -1687,7 +1701,7 @@ function renderTopDispatches(rows) {
       <td class="muted">${esc(d.start || '—')}</td>
       <td><span class="model-tag">${esc(d.model)}</span></td>
       <td class="num">${d.turns}</td>
-      <td class="num">${d.tool_uses != null ? d.tool_uses : '—'}</td>
+      <td class="num">${esc(d.tool_uses ?? '—')}</td>
       <td class="muted">${fmtDuration(d.duration_ms)}</td>
       <td class="num">${fmt(d.input)}</td>
       <td class="num">${fmt(d.output)}</td>
@@ -2001,7 +2015,9 @@ async function triggerRescan() {
   try {
     const resp = await fetch('/api/rescan', { method: 'POST' });
     const d = await resp.json();
-    btn.textContent = '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
+    btn.textContent = d.busy
+      ? '\u21bb Rescan (already scanning)'
+      : '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
     await loadData();
   } catch(e) {
     btn.textContent = '\u21bb Rescan (error)';
@@ -2032,20 +2048,18 @@ async function loadData() {
     rawData = d;
 
     if (isFirstLoad) {
-      // Restore range from URL into the dropdown
-      selectedRange = readURLRange();
-      const rangeSel = document.getElementById('range-select');
-      if (rangeSel) rangeSel.value = selectedRange;
       // Mark default TZ button active
       document.querySelectorAll('.tz-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.tz === hourlyTZ)
       );
-      // Build model filter (reads URL for model selection too)
-      buildFilterUI(d.all_models);
       updateSortIcons();
       updateModelSortIcons();
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
+    }
+    if (isFirstLoad || d.all_models.length !== allModelsList.length ||
+        d.all_models.some(model => !allModelsList.includes(model))) {
+      buildFilterUI(d.all_models);
     }
 
     applyFilter();
@@ -2055,10 +2069,25 @@ async function loadData() {
 }
 
 let autoRefreshTimer = null;
+let autoRescanInFlight = false;
+async function autoRefreshTick() {
+  if (!autoRescanInFlight) {
+    autoRescanInFlight = true;
+    try {
+      await fetch('/api/rescan', { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      autoRescanInFlight = false;
+    }
+  }
+  await loadData();
+}
+
 function scheduleAutoRefresh() {
   if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
   if (rangeIncludesToday(selectedRange)) {
-    autoRefreshTimer = setInterval(loadData, 30000);
+    autoRefreshTimer = setInterval(autoRefreshTick, 30000);
   }
 }
 
@@ -2276,6 +2305,8 @@ function initSectionNav() {
 
 initFooterMeta();
 initSectionNav();
+selectedRange = readURLRange();
+document.getElementById('range-select').value = selectedRange;
 loadData();
 scheduleAutoRefresh();
 </script>
@@ -2305,11 +2336,49 @@ def find_icon_file():
     return None
 
 
+def browser_url(host, port):
+    if host in ("localhost", "", "0.0.0.0"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
+def is_loopback(host):
+    if host.lower() in ("localhost", "localhost."):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def allow_request(self, check_origin=False):
+        if not is_loopback(self.server.server_address[0]):
+            return True
+
+        hosts = self.headers.get_all("Host", [])
+        authority = re.fullmatch(r"(\[[0-9a-f:.]+\]|[a-z0-9.]+)(?::([0-9]{1,5}))?",
+                                 hosts[0].lower()) if len(hosts) == 1 else None
+        if not authority or not is_loopback(authority[1].strip("[]")):
+            self.send_error(403, "Loopback Host required")
+            return False
+
+        if check_origin:
+            origins = self.headers.get_all("Origin", [])
+            port = int(authority[2]) if authority[2] else 80
+            same_origin = "http://" + authority[1] + (f":{port}" if port != 80 else "")
+            cross_site = self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+            if (origins and origins != [same_origin]) or (not origins and cross_site):
+                self.send_error(403, "Same-origin rescan required")
+                return False
+        return True
+
     def do_GET(self):
+        if not self.allow_request():
+            return
         # self.path includes the query string, but every URL the UI emits has
         # one (e.g. "/?range=all"); compare the bare path so bookmarkable
         # URLs don't fall through to 404.
@@ -2361,21 +2430,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if not self.allow_request(check_origin=path == "/api/rescan"):
+            return
         if path == "/api/rescan":
-            # Incremental scan: ingest new/changed JSONL without touching
-            # existing rows. The DB is append-only and the only durable store
-            # of history once Claude Code prunes old transcripts, so we must
-            # never delete it here — scan() dedupes via the message_id index.
-            # Pass DB_PATH / DEFAULT_PROJECTS_DIRS explicitly so tests that
-            # patch the module globals are honored (scan's defaults are
-            # frozen at def time and would otherwise target the real paths).
             import scanner
-            db_path = DB_PATH
-            result = scanner.scan(
-                db_path=db_path,
-                projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
-                verbose=False,
-            )
+            if not RESCAN_LOCK.acquire(blocking=False):
+                result = {"busy": True}
+            else:
+                try:
+                    result = scanner.scan(
+                        db_path=DB_PATH,
+                        projects_dirs=getattr(self.server, "projects_dirs", None)
+                        or scanner.DEFAULT_PROJECTS_DIRS,
+                        verbose=False,
+                    )
+                finally:
+                    RESCAN_LOCK.release()
             body = json.dumps(result).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2387,19 +2457,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def serve(host=None, port=None, surface=None):
+def serve(host=None, port=None, surface=None, projects_dirs=None, on_ready=None):
     global SURFACE
     if surface:
         SURFACE = surface
     host = host or os.environ.get("HOST", "localhost")
     port = port or int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"Dashboard running at http://{host}:{port}")
-    print("Press Ctrl+C to stop.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    with ThreadingHTTPServer((host, port), DashboardHandler) as server:
+        server.projects_dirs = projects_dirs
+        url = browser_url(*server.server_address)
+        print(f"Dashboard running at {url}")
+        print("Press Ctrl+C to stop.")
+        if on_ready:
+            on_ready(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
 
 
 if __name__ == "__main__":

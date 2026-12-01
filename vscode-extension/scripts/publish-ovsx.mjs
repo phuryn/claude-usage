@@ -11,9 +11,6 @@
  *   gh release download vX.Y.Z --pattern "claude-usage-phuryn-X.Y.Z.vsix"
  *   npm run publish:ovsx -- --vsix path/to/claude-usage-phuryn-X.Y.Z.vsix
  *
- * Without --vsix it looks for claude-usage-phuryn-<package.json version>.vsix
- * in this folder (what `npm run package` writes).
- *
  * The token comes from OVSX_PAT or OPEN_VSX_API_KEY in the environment, or from
  * OPEN_VSX_API_KEY in this folder's .env (gitignored), or in the sibling
  * grok-build-vscode checkout's .env (same namespace key). Without one, `ovsx` opens
@@ -31,11 +28,17 @@ const version = pkg.version;
 
 const argv = process.argv.slice(2);
 const vsixArg = argv.includes("--vsix") ? argv[argv.indexOf("--vsix") + 1] : "";
-const vsix = path.resolve(vsixArg || path.join(root, `${pkg.name}-${version}.vsix`));
+const downloadHint = `Download the release's own: gh release download v${version} --pattern "${pkg.name}-${version}.vsix"`;
+if (!vsixArg || vsixArg.startsWith("--")) {
+  console.error("Pass --vsix <path> with the GitHub Release asset.");
+  console.error(downloadHint);
+  process.exit(1);
+}
+const vsix = path.resolve(vsixArg);
 
 if (!existsSync(vsix)) {
   console.error(`No ${vsix}.`);
-  console.error(`Download the release's own: gh release download v${version} --pattern "${pkg.name}-${version}.vsix"`);
+  console.error(downloadHint);
   process.exit(1);
 }
 // Publishing yesterday's .vsix under today's version is invisible until someone installs it.
@@ -69,10 +72,10 @@ if (!token) {
 
 console.log(`Publishing ${path.basename(vsix)} to Open VSX...`);
 try {
-  // Passed as an argument rather than printed, and never logged.
-  execFileSync("npx", ["--yes", "ovsx", "publish", vsix, "-p", token], {
+  execFileSync("npx", ["--yes", "ovsx", "publish", vsix], {
     stdio: "inherit",
     cwd: root,
+    env: { ...process.env, OVSX_PAT: token },
     shell: process.platform === "win32",
   });
 } catch {
