@@ -1290,6 +1290,54 @@ class TestRepairUnknownProjects(unittest.TestCase):
 
 
 class TestScanFileBoundaries(unittest.TestCase):
+    def test_scan_leaves_newline_appended_after_eof_for_next_scan(self):
+        from scanner import _complete_lines
+
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                transcript = root / "session.jsonl"
+                db = root / "usage.db"
+                first = _make_assistant_record(input_tokens=100) + "\n"
+                second = _make_assistant_record(input_tokens=200)
+                third = _make_assistant_record(input_tokens=300) + "\n"
+                transcript.write_bytes(first.encode("utf-8"))
+
+                def scan_fixture():
+                    return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                if incremental:
+                    scan_fixture()
+                with transcript.open("ab") as writer:
+                    writer.write(second.encode("utf-8"))
+
+                def append_after_yield(stream):
+                    for number, line in _complete_lines(stream):
+                        yield number, line
+                        if not line.endswith("\n"):
+                            # The parser consumed the EOF record. The writer now terminates it.
+                            with transcript.open("ab") as writer:
+                                writer.write(b"\n")
+
+                # The unseeded scan uses parse_jsonl_file. The seeded scan resumes its cursor.
+                with mock.patch("scanner._complete_lines", side_effect=append_after_yield):
+                    scan_fixture()
+                self.assertEqual(transcript.read_bytes(), (first + second + "\n").encode("utf-8"))
+
+                conn = get_db(db)
+                try:
+                    cursor = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                    with transcript.open("ab") as writer:
+                        writer.write(third.encode("utf-8"))
+                    scan_fixture()
+                    turns = conn.execute("SELECT input_tokens FROM turns ORDER BY id").fetchall()
+                    self.assertEqual([turn[0] for turn in turns], [100, 200, 300])
+                    self.assertEqual(cursor, 2)
+                    self.assertEqual(conn.execute("SELECT lines FROM processed_files").fetchone()[0], 3)
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+                finally:
+                    conn.close()
+
     def test_parse_jsonl_file_counts_complete_final_object_at_eof(self):
         with tempfile.TemporaryDirectory() as work:
             transcript = Path(work) / "session.jsonl"

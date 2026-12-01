@@ -524,13 +524,18 @@ def upsert_agents(conn, agents):
 def _complete_lines(stream):
     """Yield terminated lines and a final JSON object even without a newline."""
     for line_number, line in enumerate(stream, 1):
-        if not line.endswith("\n"):
-            try:
-                if not isinstance(json.loads(line), dict):
-                    break
-            except json.JSONDecodeError:
-                break
-        yield line_number, line
+        if line.endswith("\n"):
+            yield line_number, line
+            continue
+
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if isinstance(record, dict):
+            yield line_number, line
+        # A later read could see a newline appended to the record we just counted.
+        return
 
 
 def parse_jsonl_file(filepath):
