@@ -22,6 +22,7 @@ from unittest import mock
 import cli
 import dashboard
 import scanner
+from test_codex import context, meta, response, usage, write_records
 from test_scanner import _make_assistant_record
 
 
@@ -55,6 +56,95 @@ const document = {
                                 capture_output=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_tool_range_and_model_filters_keep_all_dashboard_totals_in_sync(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            projects = root / "projects"
+            projects.mkdir()
+            rollouts = root / "codex" / "sessions"
+            rollouts.mkdir(parents=True)
+            db = root / "usage.db"
+            today, yesterday = [
+                datetime(2026, 4, day, 12).astimezone(timezone.utc).isoformat()
+                for day in (8, 7)
+            ]
+            claude = json.loads(_make_assistant_record(
+                session_id="shared", message_id="response:short", model="claude-opus-4-7",
+                cwd="/demo/workbench", timestamp=today, input_tokens=1_000_000,
+                output_tokens=0, cache_read=0, cache_creation=0))
+            claude["gitBranch"] = "main"
+            write_records(projects / "claude.jsonl", [claude])
+            write_records(rollouts / "rollout-fixture.jsonl", [
+                meta(timestamp=yesterday), context(),
+                response("other-day", usage(1_000_000, 0, 0, 0), yesterday),
+                response("short", usage(272_000, 170_000, 2000, 10_000), today),
+                response("long", usage(272_001, 170_001, 2000, 10_000), today),
+                context("gpt-5.2-codex", "unpriced"),
+                response("other-model", usage(200, 200, 0, 0), today, turn_id="unpriced"),
+            ])
+            with mock.patch.object(scanner, "DEFAULT_PROJECTS_DIRS", [projects]), \
+                    mock.patch.dict(os.environ, {"CODEX_HOME": str(root / "codex")}):
+                scanner.scan(db_path=db, verbose=False)
+            snapshot = dashboard.get_dashboard_data(db)
+        codex = next(row for row in snapshot["sessions_all"] if row["source"] == "codex")
+        self.assertEqual({r["long_context"] for r in codex["by_model"] if r["model"] == "gpt-6.2-sol"},
+                         {False, True})
+
+        actual = self.run_script("rawData = " + json.dumps(snapshot) + r""";
+getRangeBounds = () => ({start: "2026-04-08", end: "2026-04-08"});
+renderDailyChart = renderModelChart = renderProjectChart = renderSubagentChart = () => {};
+let stats, hourly, exports;
+renderStats = value => { stats = value; };
+renderHourlyChart = value => { hourly = value; };
+downloadCSV = (name, header, rows) => { exports[name] = {header, rows}; };
+const outcomes = [];
+for (const [tool, models] of [
+  ['all', rawData.all_models],
+  ['claude', rawData.all_models],
+  ['codex', rawData.all_models],
+  ['codex', ['gpt-6.2-sol']],
+  ['codex', ['gpt-5.2-codex']],
+  ['codex', ['claude-opus-4-7']],
+]) {
+  selectedModels = new Set(models);
+  setTool(tool);
+  exports = {};
+  exportSessionsCSV(); exportProjectsCSV(); exportProjectBranchCSV(); exportModelCSV();
+  outcomes.push({
+    stats, exports, hours: hourly.hours.reduce((sum, h) => sum + h.totalTurns, 0),
+    peakHidden: elements['peak-legend'].hidden,
+    noteHidden: ['cache', 'subagent', 'dispatch'].map(key => elements[key + '-source-note'].hidden),
+    hit: elements['cache-range-hit-rate'].textContent,
+    writeShare: elements['cache-write-share'].textContent,
+    unpriced: elements['model-cost-body'].innerHTML.includes('n/a'),
+  });
+}
+console.log(JSON.stringify(outcomes));
+""")
+        expectations = [
+            (5.9160002, 4, ["Claude Code", "Codex"], "22.0%", "0.3%"),
+            (5.0, 1, ["Claude Code"], "0.0%", "0.0%"),
+            (0.9160002, 3, ["Codex"], "62.5%", "1.6%"),
+            (0.9160002, 2, ["Codex"], "62.5%", "1.6%"),
+            (0, 1, ["Codex"], "100.0%", "—"),
+            (0, 0, [], "—", "—"),
+        ]
+        self.assertEqual(len(actual), len(expectations))
+        for i, (result, (cost, turns, tools, hit, share)) in enumerate(zip(actual, expectations)):
+            with self.subTest(case=i):
+                self.assertAlmostEqual(result["stats"]["cost"], cost)
+                self.assertEqual(result["stats"]["turns"], turns)
+                self.assertEqual(result["hours"], turns)
+                self.assertEqual((result["hit"], result["writeShare"]), (hit, share))
+                self.assertEqual(result["peakHidden"], i != 1)
+                self.assertEqual(result["noteHidden"], [i < 2] * 3)
+                self.assertEqual(result["unpriced"], i in (0, 2, 4))
+                for name, export in result["exports"].items():
+                    if name != "cost_by_model":
+                        self.assertEqual(export["header"][1], "Tool")
+                        self.assertEqual(sorted(row[1] for row in export["rows"]), tools)
+                    self.assertAlmostEqual(sum(float(row[-1]) for row in export["rows"]), cost, places=4)
 
     def test_cache_hit_rate_and_write_share_match_fixture_db(self):
         opus, sonnet, local = "claude-opus-4-7", "claude-sonnet-4-6", "gemma"
@@ -664,6 +754,7 @@ class TestDashboardRequests(unittest.TestCase):
         self.projects.mkdir()
         self.db = self.work / "usage.db"
         for patch in (mock.patch.object(dashboard, "DB_PATH", self.db),
+                      mock.patch.dict(os.environ, {"CODEX_HOME": str(self.work / "codex")}),
                       mock.patch.object(scanner, "DEFAULT_PROJECTS_DIRS", [self.projects])):
             patch.start()
             self.addCleanup(patch.stop)
@@ -683,6 +774,24 @@ class TestDashboardRequests(unittest.TestCase):
             return response.status, response.read()
         finally:
             conn.close()
+
+    def test_rescan_imports_new_codex_usage_with_default_roots(self):
+        sessions = self.work / "codex" / "sessions"
+        sessions.mkdir(parents=True)
+        rollout = sessions / "rollout-fixture.jsonl"
+        write_records(rollout, [meta(), context(), response("first", usage(300, 100, 0, 50))])
+        status, _ = self.request("POST", "/api/rescan")
+        self.assertEqual(status, 200)
+        write_records(rollout, [response("second", usage(400, 200, 0, 100))], "a")
+        status, body = self.request("POST", "/api/rescan")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["updated"], 1)
+        status, body = self.request("GET", "/api/data")
+        self.assertEqual(status, 200)
+        snapshot = json.loads(body)
+        self.assertEqual(snapshot["codex_models"], ["gpt-6.2-sol"])
+        self.assertEqual([(r["source"], r["turns"], r["input"], r["cache_read"])
+                          for r in snapshot["sessions_all"]], [("codex", 2, 400, 300)])
 
     def test_loopback_requires_local_host_and_same_post_origin(self):
         for method, path, headers, expected in (

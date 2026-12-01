@@ -340,7 +340,7 @@ class TestNonBillableModelFallback(unittest.TestCase):
     def test_readurlmodels_fallback_in_html_template(self):
         # The fallback logic is JS; we assert the source contains the guard so
         # a future refactor doesn't silently remove it.
-        self.assertIn("billable.length ? billable : allModels", HTML_TEMPLATE)
+        self.assertIn("defaults.length ? defaults : allModels", HTML_TEMPLATE)
 
 
 class TestDashboardHTTP(unittest.TestCase):
@@ -355,6 +355,9 @@ class TestDashboardHTTP(unittest.TestCase):
         import scanner as _s
         cls._tmpdir = tempfile.TemporaryDirectory()
         tmp = Path(cls._tmpdir.name)
+        cls._codex_home = mock.patch.dict(os.environ, {"CODEX_HOME": str(tmp / "codex")})
+        cls._codex_home.start()
+        cls.addClassCleanup(cls._codex_home.stop)
         tmp_projects = tmp / "projects"
         tmp_projects.mkdir()
         cls._patches = {
@@ -684,11 +687,38 @@ class TestPricingParity(unittest.TestCase):
                "claude-sonnet-5-5", "claude-sonnet-5-20260801", "claude-haiku-5-5-20261001",
                "claude-haiku-4-5-20251001", "some-fable-variant", "claude-opus-9",
                "claude-sonnet-x", "gemma-3", ""]
-        script = js + ";console.log(JSON.stringify(" + json.dumps(ids) + ".map(getPricing)));"
+        script = js + ";console.log(JSON.stringify(" + json.dumps(ids) + ".map(model => getPricing(model))));"
         out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
         for model, js_p in zip(ids, json.loads(out)):
             with self.subTest(model=model):
                 self.assertEqual(js_p, get_pricing(model))
+
+    def test_openai_models_prices_and_lookup_match_in_both_tiers(self):
+        import shutil, subprocess
+        from cli import OPENAI_PRICING, get_pricing
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = HTML_TEMPLATE.index("const PRICING = {")
+        end = HTML_TEMPLATE.index("function calcCost(")
+        unknown = ["gpt-6.2-luna", "gpt-6.2-terra", "gpt-6.1-astra", "gpt-6.1-luna",
+                   "gpt-5.2-codex", "gpt-5.1-codex-2025-11-13", "gpt-5.4-pro",
+                   "gpt-6.2-sol-preview", "gpt-opus-sonnet", "claude-opus-5"]
+        ids = [*OPENAI_PRICING, "gpt-6.2-sol-2026-11-01", "gpt-5.4-mini-20261101",
+               "gpt-5.3-codex-2026-01-01", *unknown]
+        script = (HTML_TEMPLATE[start:end] + "\nconst ids = " + json.dumps(ids) +
+                  ";console.log(JSON.stringify({ table: OPENAI_PRICING, prices: ids.map("
+                  "model => [getPricing(model, false, 'codex'), getPricing(model, true, 'codex')]), "
+                  "withoutSource: ['gpt-opus-sonnet', 'openai/gpt-opus-sonnet'].map(model => getPricing(model)) }));")
+        actual = json.loads(subprocess.run([node, "-e", script], capture_output=True,
+                                          text=True, check=True).stdout)
+        self.assertEqual(actual["table"], {model: list(tiers) for model, tiers in OPENAI_PRICING.items()})
+        self.assertEqual(actual["prices"], [[get_pricing(model, long, "codex") for long in (False, True)]
+                                           for model in ids])
+        self.assertEqual(actual["prices"][-len(unknown):], [[None, None]] * len(unknown))
+        self.assertEqual(actual["withoutSource"], [None, None])
+        self.assertIsNone(get_pricing("openai/gpt-opus-sonnet"))
 
 
 class TestSessionByModelBreakdown(unittest.TestCase):

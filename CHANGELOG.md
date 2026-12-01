@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.7.0 — TBD
+
+### Scanner
+
+- Added incremental scanning of OpenAI Codex rollouts and migrated existing usage to identify its tool.
+- Added Codex models and per-request OpenAI API cost estimates to CLI reports.
+
+### Dashboard
+
+- Added a Tool filter and tool labels to the session, project, and branch tables when Codex usage is present.
+- Added OpenAI API cost estimates with separate short- and long-context pricing and included Codex usage in the cache hit-rate chart.
+
 ## v1.6.0 — TBD
 
 ### Dashboard

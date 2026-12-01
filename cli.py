@@ -1,5 +1,5 @@
 """
-cli.py - Command-line interface for the Claude Code usage dashboard.
+cli.py - Command-line interface for Claude Code and Codex usage.
 
 Commands:
   scan      - Scan JSONL files and update the database
@@ -9,12 +9,13 @@ Commands:
 """
 
 import os
+import re
 import sys
 import sqlite3
 from pathlib import Path
 from datetime import datetime, date, timedelta
 
-from scanner import VERSION, local_timestamp_sql
+from scanner import CODEX_LONG_CONTEXT_THRESHOLD, LONG_CONTEXT_SQL, VERSION, local_timestamp_sql
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
@@ -54,9 +55,86 @@ PRICING = {
     "claude-haiku-4-5":  {"input":  1.00, "output":  5.00, "cache_read": 0.10, "cache_write":  1.25},
 }
 
-def get_pricing(model):
+# OpenAI Standard API prices per million tokens, short then long, from
+# https://developers.openai.com/api/docs/pricing (checked 2026-12-01).
+# GPT-5.3-Codex: https://developers.openai.com/api/docs/models/gpt-5.3-codex
+# Reasoning is already included in output. Writes use the 30-minute rate
+# because rollouts omit TTL (no writes observed in the sampled responses).
+# Long rates apply to the entire request above 272,000 input tokens, including
+# cache. A single price row means no long tier. Unlisted write rates add $0.
+OPENAI_PRICING = {
+    "gpt-6.2-astra": (
+        {"input": 8, "cache_read": 0.4, "output": 40, "cache_write": 10, "cache_write_12h": 20},
+        {"input": 16, "cache_read": 0.8, "output": 60, "cache_write": 20, "cache_write_12h": 40},
+    ),
+    "gpt-6.2-sol": (
+        {"input": 2, "cache_read": 0.1, "output": 10, "cache_write": 2.5, "cache_write_12h": 5},
+        {"input": 4, "cache_read": 0.2, "output": 15, "cache_write": 5, "cache_write_12h": 10},
+    ),
+    "gpt-6.1-sol": (
+        {"input": 2, "cache_read": 0.1, "output": 10, "cache_write": 2.5, "cache_write_12h": 5},
+        {"input": 4, "cache_read": 0.2, "output": 15, "cache_write": 5, "cache_write_12h": 10},
+    ),
+    "gpt-6.1-terra": (
+        {"input": 1, "cache_read": 0.05, "output": 5, "cache_write": 1.25, "cache_write_12h": 2.5},
+        {"input": 2, "cache_read": 0.1, "output": 7.5, "cache_write": 2.5, "cache_write_12h": 5},
+    ),
+    "gpt-6-astra": (
+        {"input": 10, "cache_read": 1, "output": 50, "cache_write": 12.5, "cache_write_12h": 25},
+        {"input": 20, "cache_read": 2, "output": 75, "cache_write": 25, "cache_write_12h": 50},
+    ),
+    "gpt-6-sol": (
+        {"input": 2, "cache_read": 0.2, "output": 10, "cache_write": 2.5, "cache_write_12h": 5},
+        {"input": 4, "cache_read": 0.4, "output": 15, "cache_write": 5, "cache_write_12h": 10},
+    ),
+    "gpt-6-luna": (
+        {"input": 0.1, "cache_read": 0.01, "output": 0.5, "cache_write": 0.125, "cache_write_12h": 0.25},
+        {"input": 0.2, "cache_read": 0.02, "output": 0.75, "cache_write": 0.25, "cache_write_12h": 0.5},
+    ),
+    "gpt-5.6-sol": (
+        {"input": 4, "cache_read": 0.4, "output": 20, "cache_write": 5, "cache_write_12h": 10},
+        {"input": 8, "cache_read": 0.8, "output": 30, "cache_write": 10, "cache_write_12h": 20},
+    ),
+    "gpt-5.6-terra": (
+        {"input": 2, "cache_read": 0.2, "output": 12, "cache_write": 2.5, "cache_write_12h": 5},
+        {"input": 4, "cache_read": 0.4, "output": 18, "cache_write": 5, "cache_write_12h": 10},
+    ),
+    "gpt-5.6-luna": (
+        {"input": 0.2, "cache_read": 0.02, "output": 1.2, "cache_write": 0.25, "cache_write_12h": 0.5},
+        {"input": 0.4, "cache_read": 0.04, "output": 1.8, "cache_write": 0.5, "cache_write_12h": 1},
+    ),
+    "gpt-5.5": (
+        {"input": 5, "cache_read": 0.5, "output": 30, "cache_write": 0},
+        {"input": 10, "cache_read": 1, "output": 45, "cache_write": 0},
+    ),
+    "gpt-5.4": (
+        {"input": 2.5, "cache_read": 0.25, "output": 15, "cache_write": 0},
+        {"input": 5, "cache_read": 0.5, "output": 22.5, "cache_write": 0},
+    ),
+    "gpt-5.4-mini": ({"input": 0.75, "cache_read": 0.075, "output": 4.5, "cache_write": 0},),
+    "gpt-5.4-nano": ({"input": 0.2, "cache_read": 0.02, "output": 1.25, "cache_write": 0},),
+    "gpt-5.3-codex": ({"input": 1.75, "cache_read": 0.175, "output": 14, "cache_write": 0},),
+    "gpt-5.2": ({"input": 1.75, "cache_read": 0.175, "output": 14, "cache_write": 0},),
+    "gpt-5.1": ({"input": 1.25, "cache_read": 0.125, "output": 10, "cache_write": 0},),
+    "gpt-5": ({"input": 1.25, "cache_read": 0.125, "output": 10, "cache_write": 0},),
+    "gpt-5-mini": ({"input": 0.25, "cache_read": 0.025, "output": 2, "cache_write": 0},),
+    "gpt-5-nano": ({"input": 0.05, "cache_read": 0.005, "output": 0.4, "cache_write": 0},),
+}
+
+
+def get_pricing(model, long_context=False, source=None):
     if not model:
         return None
+    if source == "codex" or re.search(r"(^|[/.:_-])gpt", model, re.I):
+        if source == "claude":
+            return None
+        prices = OPENAI_PRICING.get(model)
+        if prices is None:
+            # Only a dated snapshot inherits a GPT base price. In particular
+            # "-codex" and "-pro" suffixes can identify different models.
+            base = re.sub(r"-[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4})$", "", model)
+            prices = OPENAI_PRICING.get(base)
+        return prices[int(bool(long_context) and len(prices) == 2)] if prices else None
     if model in PRICING:
         return PRICING[model]
     # Longest key the id starts with, ending at a boundary: handles date-suffixed
@@ -83,7 +161,8 @@ def get_pricing(model):
 CACHE_WRITE_1H_MULTIPLIER = 2.0
 
 
-def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0):
+def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0,
+              *, long_context=None, source=None):
     """Cost in USD.
 
     ``cache_creation`` is the total cache-creation tokens and
@@ -92,10 +171,13 @@ def calc_cost(model, inp, out, cache_read, cache_creation, cache_creation_1h=0):
     ``cache_creation_1h`` bill the whole bucket at the 5-minute rate, which
     preserves the previous behaviour for rows recorded before the split.
     """
-    p = get_pricing(model)
+    if long_context is None:
+        long_context = inp + cache_read + cache_creation > CODEX_LONG_CONTEXT_THRESHOLD
+    p = get_pricing(model, long_context, source)
     if not p:
         return 0.0
-    cache_creation_1h = max(0, min(cache_creation_1h, cache_creation))
+    cache_creation_1h = (0 if source == "codex" or model.lower().startswith("gpt") else
+                         max(0, min(cache_creation_1h, cache_creation)))
     cache_creation_5m = cache_creation - cache_creation_1h
     return (
         inp               * p["input"]       / 1_000_000 +
@@ -135,6 +217,42 @@ def require_db():
     return conn
 
 
+def usage_breakdown(conn, start=None, end=None):
+    """Return display totals by model and day, pricing each request tier first."""
+    local_day = local_timestamp_sql("timestamp")
+    where = "WHERE day BETWEEN ? AND ?" if start is not None else ""
+    rows = conn.execute(f"""
+        SELECT {local_day} AS day, COALESCE(NULLIF(model, ''), 'unknown') AS model_name,
+               source, {LONG_CONTEXT_SQL} AS long_context,
+               SUM(input_tokens) AS inp, SUM(output_tokens) AS out,
+               SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc,
+               SUM(cache_creation_1h_tokens) AS cc1h, COUNT(*) AS turns
+        FROM turns
+        {where}
+        GROUP BY day, model_name, source, long_context
+    """, (start, end) if where else ())
+    by_model = {}
+    by_day = {}
+    fields = ("inp", "out", "cr", "cc", "turns")
+    for r in rows:
+        key = (r["model_name"], r["source"])
+        model = by_model.setdefault(key, dict.fromkeys((*fields, "cost"), 0))
+        day = by_day.setdefault(r["day"], dict.fromkeys((*fields, "cost"), 0))
+        cost = calc_cost(key[0], r["inp"] or 0, r["out"] or 0, r["cr"] or 0,
+                         r["cc"] or 0, r["cc1h"] or 0, long_context=r["long_context"], source=key[1])
+        for field in fields:
+            model[field] += r[field] or 0
+            day[field] += r[field] or 0
+        model["cost"] += cost
+        day["cost"] += cost
+    models = sorted(by_model, key=lambda key: (-by_model[key]["inp"] - by_model[key]["out"], key))
+    return [(key, by_model[key]) for key in models], by_day
+
+
+def model_cost(model, source, cost):
+    return "n/a" if source == "codex" and not get_pricing(model, source=source) else fmt_cost(cost)
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 def cmd_scan(projects_dir=None):
@@ -147,25 +265,12 @@ def cmd_today():
     today = date.today().isoformat()
 
     local_day = local_timestamp_sql("timestamp")
-    rows = conn.execute(f"""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            SUM(cache_creation_1h_tokens) as cc1h,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE {local_day} = ?
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """, (today,)).fetchall()
+    rows, _ = usage_breakdown(conn, today, today)
 
     sessions = conn.execute(f"""
-        SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
-        WHERE {local_day} = ?
+        SELECT COUNT(*) AS cnt FROM (
+            SELECT DISTINCT session_id, source FROM turns WHERE {local_day} = ?
+        )
     """, (today,)).fetchone()
 
     subagent = conn.execute(f"""
@@ -185,20 +290,21 @@ def cmd_today():
     if not rows:
         print("  No usage recorded today.")
         print()
+        conn.close()
         return
 
     total_inp = total_out = total_cr = total_cc = total_turns = 0
     total_cost = 0.0
 
-    for r in rows:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
-        total_cost += cost
+    for (model, source), r in rows:
+        total_cost += r["cost"]
         total_inp += r["inp"] or 0
         total_out += r["out"] or 0
         total_cr  += r["cr"]  or 0
         total_cc  += r["cc"]  or 0
         total_turns += r["turns"]
-        print(f"  {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        print(f"  {model:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  "
+              f"out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print(f"  {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
@@ -221,40 +327,13 @@ def cmd_week():
     end = today_d.isoformat()
 
     local_day = local_timestamp_sql("timestamp")
-    by_day_model = conn.execute(f"""
-        SELECT
-            {local_day} as day,
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            SUM(cache_creation_1h_tokens) as cc1h,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE day BETWEEN ? AND ?
-        GROUP BY day, model
-    """, (start, end)).fetchall()
-
-    by_model = conn.execute(f"""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            SUM(cache_creation_1h_tokens) as cc1h,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE {local_day} BETWEEN ? AND ?
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """, (start, end)).fetchall()
+    by_model, per_day = usage_breakdown(conn, start, end)
 
     sessions = conn.execute(f"""
-        SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
-        WHERE {local_day} BETWEEN ? AND ?
+        SELECT COUNT(*) AS cnt FROM (
+            SELECT DISTINCT session_id, source FROM turns
+            WHERE {local_day} BETWEEN ? AND ?
+        )
     """, (start, end)).fetchone()
 
     print()
@@ -268,16 +347,6 @@ def cmd_week():
         conn.close()
         return
 
-    # Aggregate per-day across models (with per-turn cost attribution)
-    per_day = {}
-    for r in by_day_model:
-        d = r["day"]
-        bucket = per_day.setdefault(d, {"turns": 0, "inp": 0, "out": 0, "cost": 0.0})
-        bucket["turns"] += r["turns"]
-        bucket["inp"]   += r["inp"] or 0
-        bucket["out"]   += r["out"] or 0
-        bucket["cost"]  += calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
-
     print("  By Day:")
     for i in range(7):
         d = (start_d + timedelta(days=i)).isoformat()
@@ -289,15 +358,15 @@ def cmd_week():
 
     total_inp = total_out = total_cr = total_cc = total_turns = 0
     total_cost = 0.0
-    for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
-        total_cost  += cost
+    for (model, source), r in by_model:
+        total_cost  += r["cost"]
         total_inp   += r["inp"] or 0
         total_out   += r["out"] or 0
         total_cr    += r["cr"]  or 0
         total_cc    += r["cc"]  or 0
         total_turns += r["turns"]
-        print(f"    {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        print(f"    {model:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  "
+              f"out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print(f"    {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
@@ -335,32 +404,25 @@ def cmd_stats():
     """).fetchone()
 
     # By model from turns (each turn has the actual model used)
-    by_model = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            SUM(cache_creation_1h_tokens) as cc1h,
-            COUNT(*)                   as turns,
-            COUNT(DISTINCT session_id) as sessions
-        FROM turns
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """).fetchall()
+    by_model, _ = usage_breakdown(conn)
+    model_sessions = {(r["model_name"], r["source"]): r["sessions"] for r in conn.execute("""
+        SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model_name, source,
+               COUNT(DISTINCT session_id) AS sessions
+        FROM turns GROUP BY model_name, source
+    """)}
 
     # Top 5 projects from turns (join with sessions for project name)
     top_projects = conn.execute("""
-        SELECT
-            COALESCE(s.project_name, 'unknown') as project_name,
-            SUM(t.input_tokens)  as inp,
-            SUM(t.output_tokens) as out,
-            COUNT(*)             as turns,
-            COUNT(DISTINCT t.session_id) as sessions
-        FROM turns t
-        LEFT JOIN sessions s ON t.session_id = s.session_id
-        GROUP BY s.project_name
+        SELECT project_name, SUM(inp) AS inp, SUM(out) AS out,
+               SUM(turns) AS turns, COUNT(session_id) AS sessions
+        FROM (
+            SELECT COALESCE(s.project_name, 'unknown') AS project_name, t.session_id,
+                   SUM(t.input_tokens) AS inp, SUM(t.output_tokens) AS out, COUNT(*) AS turns
+            FROM turns t
+            LEFT JOIN sessions s ON t.session_id = s.session_id AND t.source = s.source
+            GROUP BY project_name, t.session_id, t.source
+        )
+        GROUP BY project_name
         ORDER BY inp + out DESC
         LIMIT 5
     """).fetchall()
@@ -393,14 +455,12 @@ def cmd_stats():
     """, (start.isoformat(), today.isoformat())).fetchone()
 
     # Build total cost across all models
-    total_cost = sum(
-        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
-        for r in by_model
-    )
+    total_cost = sum(r["cost"] for _, r in by_model)
 
     print()
     hr("=")
-    print("  Claude Code Usage - All-Time Statistics")
+    tool_name = "claude-usage" if any(source == "codex" for (_, source), _ in by_model) else "Claude Code Usage"
+    print(f"  {tool_name} - All-Time Statistics")
     hr("=")
 
     first_date = session_info["first_day"] or ""
@@ -410,20 +470,19 @@ def cmd_stats():
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")
     print(f"  Subagent turns:   {fmt(subagent['turns'] or 0)}")
     print()
-    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (raw prompt tokens)")
+    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (uncached prompt tokens)")
     print(f"  Output tokens:    {fmt(totals['out'] or 0):<12}  (generated tokens)")
-    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (90% cheaper than input)")
-    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (25% premium on input)")
+    print(f"  Cache read:       {fmt(totals['cr'] or 0)}")
+    print(f"  Cache creation:   {fmt(totals['cc'] or 0)}")
     print(f"  Subagent tokens:  {fmt(subagent['tokens'] or 0):<12}  (included in totals)")
     print()
     print(f"  Est. total cost:  ${total_cost:.4f}")
     hr()
 
     print("  By Model:")
-    for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0, r["cc1h"] or 0)
-        print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns'] or 0):<6}  "
-              f"in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+    for (model, source), r in by_model:
+        print(f"    {model:<30}  sessions={model_sessions[(model, source)]:<4}  turns={fmt(r['turns']):<6}  "
+              f"in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print("  Top Projects:")
@@ -484,7 +543,7 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 USAGE = """
-Claude Code Usage Dashboard
+claude-usage — Claude Code and Codex
 
 Usage:
   python cli.py scan [--projects-dir PATH]   Scan JSONL files and update database

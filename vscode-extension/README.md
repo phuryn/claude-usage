@@ -2,13 +2,13 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE.txt)
 
-**See your Claude Code usage — tokens, costs, sessions, projects — right inside VS Code.**
+**See Claude Code and Codex tokens, estimated costs, sessions, and projects inside VS Code.**
 
 ![Daily usage view](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage1.png)
 
-The extension reads your local Claude Code JSONL transcripts (the ones Claude Code already writes regardless of plan) and renders the same dashboard the Python tool ships, embedded as a VS Code sidebar. Your usage data stays on your machine. The extension sends an anonymous event when you open the sidebar, subject to your telemetry settings. [Privacy details](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
+The extension reads local Claude Code transcripts and Codex rollouts and embeds the Python dashboard in the VS Code sidebar. Your usage data stays on your machine. The extension sends an anonymous event when you open the sidebar, subject to your telemetry settings. [Privacy details](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
 
-Works on **API, Pro, and Max plans**. Captures usage from the Claude Code CLI, the official VS Code extension, and dispatched Code sessions.
+Captures usage from the Claude Code CLI, the official Claude Code VS Code extension, dispatched Code sessions, and Codex CLI rollouts. When Codex usage is present, use the Tool filter to view either tool or both.
 
 ---
 
@@ -21,7 +21,7 @@ Works on **API, Pro, and Max plans**. Captures usage from the Claude Code CLI, t
 - **Model multi-select** and a **date-range** dropdown to scope everything at once
 - A sticky **section nav** for jumping between sections, and **collapsible** chart/table cards that remember what you've folded away across reloads
 
-Cost estimates use Anthropic's published API pricing (actual Max/Pro costs differ).
+Estimates use Anthropic and OpenAI standard API prices. Claude Pro/Max and ChatGPT subscription charges follow your plan.
 
 ---
 
@@ -119,7 +119,7 @@ If none of those find anything, you'll get a friendly message in the sidebar —
 
 ## Privacy
 
-The extension reads local Claude Code transcripts and serves the dashboard on `127.0.0.1`. Your transcripts, token counts, costs, sessions, and projects stay on the machine running the extension. The webview loads Chart.js from jsDelivr and verifies its integrity.
+The extension reads local Claude Code transcripts and Codex rollouts and serves the dashboard on `127.0.0.1`. Your transcripts, token counts, costs, sessions, and projects stay on the machine running the extension. The webview loads Chart.js from jsDelivr and verifies its integrity.
 
 When usage telemetry is enabled, opening the official extension's sidebar sends a random install ID and editor environment to Aptabase in the EU. Disable `claudeUsage.telemetry.enabled` to opt out. The extension also respects the editor's usage telemetry setting. [See the fields and network requests in the privacy guide](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
 
@@ -129,7 +129,7 @@ When usage telemetry is enabled, opening the official extension's sidebar sends 
 
 - **"Python 3.8 or newer required"** — install from [python.org](https://www.python.org/downloads/) and reload VS Code (`Ctrl+Shift+P` → `Developer: Reload Window`). On Windows make sure "Add Python to PATH" is checked in the installer.
 - **Sidebar stays blank or shows "starting…"** — run `Claude Usage: Show Logs`. The extension logs the resolved Python path, the install mode, the spawn command, and any stdout/stderr from the server.
-- **Dashboard renders but shows "No usage recorded"** — Claude Code hasn't written transcripts to `~/.claude/projects/` yet. Run a Claude Code session first.
+- **Dashboard renders but shows "No usage recorded"** — Run a Claude Code or Codex session, then rescan. The default Codex directory is `~/.codex/sessions/`. For a custom location, set `CODEX_HOME` in the environment where the extension runs.
 
 ---
 

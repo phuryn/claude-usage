@@ -1,8 +1,8 @@
 {
   "name": "claude-usage-phuryn",
   "displayName": "Claude Code Usage by Paweł Huryn",
-  "description": "Embed your Claude Code usage dashboard (token counts, costs, sessions, projects) directly inside VS Code. Usage data stays on your machine.",
-  "version": "1.6.0",
+  "description": "See Claude Code and Codex token counts, estimated costs, sessions, and projects inside VS Code. Usage data stays on your machine.",
+  "version": "1.7.0",
   "publisher": "PawelHuryn",
   "author": {
     "name": "Paweł Huryn",
