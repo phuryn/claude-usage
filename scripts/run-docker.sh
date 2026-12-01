@@ -31,10 +31,10 @@ echo "🚀  Starting container..."
 docker run --rm -d \
   --name "$CONTAINER" \
   --network "$NETWORK" \
-  -p "$PORT:8080" \
+  -p "127.0.0.1:$PORT:8080" \
   -v "$HOME/.claude:/root/.claude:ro" \
   -v "${CONTAINER}-data:/data" \
   -e HOST=0.0.0.0 \
   "$IMAGE"
 
-echo "✅  Running at http://localhost:${PORT}"
+echo "✅  Running at http://127.0.0.1:${PORT}"
