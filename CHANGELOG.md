@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.10 — 2026-12-01
+
+### Dashboard
+
+- Matched date ranges and auto-refresh to the server's calendar. Limited rolling ranges to the selected number of server days, ending today.
+- Matched Local peak-hour shading to the server's time zone.
+
 ## v1.5.9 — 2026-12-01
 
 ### Dashboard / CLI

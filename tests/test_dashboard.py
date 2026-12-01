@@ -7,8 +7,9 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from scanner import get_db, init_db, upsert_sessions, insert_turns
 from dashboard import get_dashboard_data, DashboardHandler, HTML_TEMPLATE
@@ -64,6 +65,15 @@ class TestGetDashboardData(unittest.TestCase):
         self.assertIn("daily_by_model", data)
         self.assertIn("sessions_all", data)
         self.assertIn("generated_at", data)
+
+    def test_snapshot_time_and_offset_use_one_server_clock_read(self):
+        server_time = datetime(2026, 6, 1, 0, 15, tzinfo=timezone(timedelta(minutes=345)))
+        with mock.patch("dashboard.datetime") as clock:
+            clock.now.return_value.astimezone.return_value = server_time
+            data = get_dashboard_data(db_path=self.db_path)
+        clock.now.assert_called_once()
+        self.assertEqual(data.get("server_utc_offset_minutes"), 345)
+        self.assertEqual(data["generated_at"], "2026-06-01 00:15:00")
 
     def test_models_populated(self):
         data = get_dashboard_data(db_path=self.db_path)
@@ -397,6 +407,7 @@ class TestDashboardHTTP(unittest.TestCase):
         with urllib.request.urlopen(url) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("application/json", resp.headers["Content-Type"])
+            self.assertEqual(resp.headers["Cache-Control"], "no-store")
             data = json.loads(resp.read())
             # Should have expected keys (or error if no DB)
             self.assertTrue("all_models" in data or "error" in data)
