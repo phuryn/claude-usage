@@ -16,6 +16,7 @@ Rounds are numbered in one sequence per repository; "Audit" is the 2026-12-01 st
 | Audit A8 | A model or agent label equal to a JavaScript built-in name (`constructor`) drops out of a table. | No real model id has such a name. | 2026-12-01 |
 | Audit A12 | Another local process can take the extension's port during startup. | Needs hostile software already running on the machine. | 2026-12-01 |
 | 012 #3 | Another container on Docker's default bridge network can reach the dashboard's listener directly and send a loopback `Host`. | Needs hostile software already running on the machine (as Audit A12); the launcher uses its own network. | 2026-12-01 |
+| 013 #2 | Clicking the Sessions CSV link between choosing a range and its snapshot arriving exports the previous range's sessions. | Needs two acts inside one local fetch, normally milliseconds; the export follows the rendered table. | 2026-12-01 |
 | 008 #4 | A subagent dispatch that runs across midnight is filtered by its start day. | Rare; the dispatch still counts once, on one day. | 2026-12-01 |
 | 008 #5 | Timestamps carrying an explicit offset instead of `Z` land in the wrong hour in the hourly chart's UTC mode. | Claude Code always writes `Z`; only hand-made sources differ. | 2026-12-01 |
 | 009 #2 | `cli.py stats` averages per active day, not per calendar day. | A long-standing definition, not a defect; changing it would be a design change. | 2026-12-01 |
