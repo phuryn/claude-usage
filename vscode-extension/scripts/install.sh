@@ -25,7 +25,7 @@ find_code_cli() {
 vsix="${1-}"
 if [ -z "$vsix" ]; then
     cd "$repo_root"
-    if ! npm ci; then
+    if ! npm ci --include=dev; then
         echo "Could not install the locked extension dependencies (npm ci failed)." >&2
         exit 1
     fi

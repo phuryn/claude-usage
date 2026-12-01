@@ -12,6 +12,7 @@
 
 - Locked the VS Code extension packaging and publishing tools and their dependencies.
 - Fixed source upgrades by installing the locked build dependencies before packaging the extension.
+- Fixed the documented source-install commands and kept build tools available when npm is configured to omit dev dependencies.
 
 ## v1.5.10 — 2026-12-01
 

@@ -26,7 +26,7 @@ function Find-CodeCli {
 
 if (-not $Vsix) {
     Set-Location -LiteralPath $ExtRoot
-    npm ci
+    npm ci --include=dev
     if ($LASTEXITCODE -ne 0) {
         throw "Could not install the locked extension dependencies (npm ci exited with code $LASTEXITCODE)."
     }
