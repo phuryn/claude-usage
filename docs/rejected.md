@@ -12,7 +12,6 @@ Rounds are numbered in one sequence per repository; "Audit" is the 2026-12-01 st
 | 001 #10, 002 #6 | Top Subagent Dispatches prices a dispatch that switched models at one model's rate. | A model switch mid-dispatch is rare; totals and every other view price per turn. | 2026-12-01 |
 | 002 #2 | A bookmarked past-month view opened during a long first scan shows the first snapshot until reload. | Needs a past-range bookmark and a long first scan of unscanned history; a reload fixes it. | 2026-12-01 |
 | 002 #7 | A CLI scan and a dashboard scan running at the same moment can double-count turns that lack message ids. | Claude Code always writes message ids, and the two scans must overlap. | 2026-12-01 |
-| 002 #9 | The Open VSX publish script fails on Windows when the `.vsix` path contains spaces. | Maintainer only; it fails loudly, and the documented download path has none. | 2026-12-01 |
 | Audit A7 | CSV cells starting with `=` can become formulas in a spreadsheet. | Needs crafted text in the user's own transcripts, an export, and clicking through the spreadsheet's warning. | 2026-12-01 |
 | Audit A8 | A model or agent label equal to a JavaScript built-in name (`constructor`) drops out of a table. | No real model id has such a name. | 2026-12-01 |
 | Audit A12 | Another local process can take the extension's port during startup. | Needs hostile software already running on the machine. | 2026-12-01 |
