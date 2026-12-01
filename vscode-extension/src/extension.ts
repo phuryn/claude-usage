@@ -5,6 +5,7 @@ import { resolveInstallMode, dashboardSpawnArgs, InstallMode } from "./install-m
 import { resolveStablePort } from "./port-allocator";
 import { ServerManager, OutputSink } from "./server-manager";
 import { DashboardSidebar } from "./sidebar";
+import { DashboardTelemetry } from "./telemetry";
 
 /**
  * workspaceState key holding the last port the dashboard bound to. Reused on the
@@ -33,12 +34,13 @@ class Extension {
   constructor(context: vscode.ExtensionContext) {
     this.context = context;
     this.output = vscode.window.createOutputChannel("Claude Usage");
+    const telemetry = new DashboardTelemetry(context);
     // The sidebar invokes onShow when VS Code reveals the webview — that's
     // when the user clicked the activity-bar icon, so it's the right moment
     // to spawn the server. openDashboard() coalesces repeat calls.
     this.sidebar = new DashboardSidebar(() => {
       void this.openDashboard();
-    }, context.extensionUri);
+    }, context.extensionUri, () => telemetry.reportDashboardOpened());
 
     context.subscriptions.push(
       this.output,

@@ -8,6 +8,8 @@
 
 Claude Code writes detailed usage logs locally — token counts, models, sessions, projects — regardless of your plan. This dashboard reads those logs and turns them into charts and cost estimates. Works on API, Pro, and Max plans.
 
+Usage data stays on the machine running the dashboard. The VS Code extension has an anonymous sidebar-opening event with an opt-out. [Privacy and network requests](docs/privacy.md).
+
 ![Claude Usage Dashboard](docs/screenshot.png)
 
 Available as a **web app** (`python cli.py dashboard`) and as a [**VS Code extension**](https://marketplace.visualstudio.com/items?itemName=PawelHuryn.claude-usage-phuryn).

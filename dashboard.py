@@ -364,8 +364,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; min-width: 0; }
   .chart-card.wide { grid-column: 1 / -1; }
   .chart-card h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 16px; }
+  #sec-daily > h2, #sec-cache > h2 { color: var(--text); }
+  #sec-cache:has(.chart-wrap[hidden]) { align-self: start; }
   .chart-wrap { position: relative; height: 240px; }
   .chart-wrap.tall { height: 300px; }
+  .cache-summary { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
+  .cache-summary dt { font-size: 11px; }
+  .cache-summary dd { font-size: 22px; font-weight: 700; }
   .chart-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
   .chart-header h2 { margin-bottom: 0; }
   .chart-header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -515,6 +520,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </button>
     <div class="jump-panel">
       <button class="jump-link" data-target="sec-daily">Daily</button>
+      <button class="jump-link" data-target="sec-cache">Cache</button>
       <button class="jump-link" data-target="sec-hourly">Distribution</button>
       <button class="jump-link" data-target="sec-models">By Model</button>
       <button class="jump-link" data-target="sec-projects">Top Projects</button>
@@ -539,9 +545,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="container">
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
-    <div class="chart-card wide" id="sec-daily" data-card="daily">
+    <div class="chart-card" id="sec-daily" data-card="daily">
       <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
+    </div>
+    <div class="chart-card" id="sec-cache" data-card="cache">
+      <h2><span class="card-caret">&#9656;</span>Cache Hit Rate</h2>
+      <dl class="cache-summary">
+        <div><dt>Range hit rate</dt><dd id="cache-range-hit-rate">—</dd></div>
+        <div><dt>Cache writes / Est. Cost</dt><dd id="cache-write-share">—</dd></div>
+      </dl>
+      <div class="chart-wrap" id="cache-chart-wrap" hidden>
+        <canvas id="chart-cache" role="img" aria-label="Daily cache hit rate in percent"></canvas>
+      </div>
     </div>
     <div class="chart-card wide" id="sec-hourly" data-card="hourly">
       <div class="chart-header">
@@ -825,6 +841,10 @@ function calcCost(model, inp, out, cacheRead, cacheCreation, cacheCreation1h = 0
 // no call site can forget the 1-hour share and price it at the 5-minute rate.
 function rowCost(r) {
   return calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation, r.cache_creation_1h || 0);
+}
+
+function cacheWriteCost(r) {
+  return rowCost({ ...r, input: 0, output: 0, cache_read: 0 });
 }
 
 // Prices a session's tokens per turn model (via its by_model breakdown)
@@ -1236,13 +1256,14 @@ function applyFilter() {
   // Daily chart: aggregate by day
   const dailyMap = Object.create(null);
   for (const r of filteredDaily) {
-    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0 };
+    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0, cache_write_cost: 0 };
     const d = dailyMap[r.day];
     d.input          += r.input;
     d.output         += r.output;
     d.cache_read     += r.cache_read;
     d.cache_creation += r.cache_creation;
     d.cost           += rowCost(r);
+    d.cache_write_cost += cacheWriteCost(r);
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
@@ -1355,6 +1376,11 @@ function applyFilter() {
 
   renderStats(totals);
   renderDailyChart(daily);
+  const history = rawData.daily_by_model;
+  const cacheStart = start ?? history[0]?.day;
+  const cacheEnd = end ?? history[history.length - 1]?.day;
+  const writeCost = byModel.reduce((sum, m) => sum + cacheWriteCost(m), 0);
+  renderCacheHitChart(dailyMap, totals, writeCost, cacheStart, cacheEnd);
   renderHourlyChart(hourlyAgg);
   renderModelChart(byModel);
   renderProjectChart(byProject);
@@ -1534,6 +1560,90 @@ function renderDailyChart(daily) {
         y2: { position: 'right', ticks: { color: C.accent, callback: v => '$' + v.toFixed(2) }, grid: { drawOnChartArea: false }, title: { display: true, text: 'Est. Cost', color: C.accent }, offset: true },
       }
     }
+  });
+}
+
+function promptTokens(row) {
+  return row.input + row.cache_creation + row.cache_read;
+}
+
+function cacheHitRate(row) {
+  const tokens = promptTokens(row);
+  return tokens > 0 ? 100 * row.cache_read / tokens : null;
+}
+
+function cacheHitSeries(dailyMap, start, end) {
+  const points = [];
+  if (!start || !end) return points;
+  // Calendar keys are server-local dates. UTC arithmetic steps over them
+  // without browser time zones or DST changing the number of dates.
+  const last = Date.parse(end + 'T00:00:00Z');
+  for (const date = new Date(start + 'T00:00:00Z'); date.getTime() <= last;
+       date.setUTCDate(date.getUTCDate() + 1)) {
+    const day = date.toISOString().slice(0, 10);
+    const row = dailyMap[day];
+    points.push({ day, rate: row ? cacheHitRate(row) : null,
+      tokens: row ? promptTokens(row) : 0, writeCost: row?.cache_write_cost ?? 0 });
+  }
+  return points;
+}
+
+function cacheRateAxis(points) {
+  let low = 100, high = 0;
+  for (const { rate } of points) {
+    if (rate === null) continue;
+    low = Math.min(low, rate);
+    high = Math.max(high, rate);
+  }
+  // Leave at least five percentage points visible around tight clusters.
+  const max = Math.min(100, Math.max(5, Math.ceil(high + 1)));
+  const min = Math.max(0, Math.min(max - 5, Math.floor(low - 1)));
+  return { min, max };
+}
+
+function renderCacheHitChart(dailyMap, totals, writeCost, start, end) {
+  const percent = value => value === null ? '—' : value.toFixed(1) + '%';
+  const writeShare = totals.cost > 0 && writeCost >= 0 && writeCost <= totals.cost
+    ? 100 * (writeCost / totals.cost) : null;
+  document.getElementById('cache-range-hit-rate').textContent = percent(cacheHitRate(totals));
+  document.getElementById('cache-write-share').textContent = percent(writeShare);
+
+  if (charts.cache) charts.cache.destroy();
+  charts.cache = null;
+  const points = cacheHitSeries(dailyMap, start, end);
+  const wrap = document.getElementById('cache-chart-wrap');
+  wrap.hidden = points.length < 2 || !points.some(p => p.rate !== null);
+  if (wrap.hidden) return;
+
+  charts.cache = new Chart(document.getElementById('chart-cache').getContext('2d'), {
+    type: 'line',
+    data: {
+      labels: points.map(p => p.day),
+      datasets: [{
+        data: points.map(p => p.rate), borderColor: C.green, pointBackgroundColor: C.green,
+        borderWidth: 2, pointRadius: 2, pointHitRadius: 8, spanGaps: false,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, resizeDelay: 150,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: item => {
+          const point = points[item.dataIndex];
+          return [
+            ` Hit rate: ${percent(point.rate)}`,
+            ` Prompt tokens: ${point.tokens.toLocaleString()}`,
+            ` Cache-write cost: ${fmtCost(point.writeCost)}`,
+          ];
+        } } },
+      },
+      scales: {
+        x: { ticks: { color: C.text, maxTicksLimit: RANGE_TICKS[selectedRange], maxRotation: 0 }, grid: { color: C.border } },
+        y: { ...cacheRateAxis(points), ticks: { color: C.text, stepSize: 1, maxTicksLimit: 6, callback: value => value + '%' },
+          grid: { color: C.border }, border: { display: false } },
+      },
+    },
   });
 }
 

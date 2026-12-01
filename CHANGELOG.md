@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.0 — 2026-12-01
+
+### Dashboard
+
+- Added a daily cache hit-rate chart with the selected range's hit rate and the share of estimated cost spent on cache writes.
+
+### VS Code extension
+
+- Added anonymous dashboard-opening telemetry with an opt-out setting and a [privacy guide](docs/privacy.md).
+
 ## v1.5.11 — 2026-12-01
 
 ### Dashboard

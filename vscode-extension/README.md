@@ -6,7 +6,7 @@
 
 ![Daily usage view](https://raw.githubusercontent.com/phuryn/claude-usage/main/docs/usage1.png)
 
-The extension reads your local Claude Code JSONL transcripts (the ones Claude Code already writes regardless of plan) and renders the same dashboard the Python tool ships, embedded as a VS Code sidebar. No API calls, no telemetry — all data stays on your machine.
+The extension reads your local Claude Code JSONL transcripts (the ones Claude Code already writes regardless of plan) and renders the same dashboard the Python tool ships, embedded as a VS Code sidebar. Your usage data stays on your machine. The extension sends an anonymous event when you open the sidebar, subject to your telemetry settings. [Privacy details](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
 
 Works on **API, Pro, and Max plans**. Captures usage from the Claude Code CLI, the official VS Code extension, and dispatched Code sessions.
 
@@ -15,6 +15,7 @@ Works on **API, Pro, and Max plans**. Captures usage from the Claude Code CLI, t
 ## What it shows
 
 - **Daily token usage** and **average hourly distribution** charts (with peak-hour shading)
+- **Daily cache hit rate** and the share of estimated cost spent on cache writes
 - **Cost by model, project, and project + branch** tables, plus **Recent Sessions** — sortable, paged, and CSV-exportable
 - **Subagent attribution** — a Subagent Tokens by Type chart and a Top Subagent Dispatches table that break dispatched Task/Agent usage out from your main sessions
 - **Model multi-select** and a **date-range** dropdown to scope everything at once
@@ -98,6 +99,7 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`):
 | `claudeUsage.pythonPath` | _(auto-discover)_ | Path to a Python 3.8+ interpreter. Leave empty to auto-detect (`claude-usage` on PATH first, then `python3`, then `python`). |
 | `claudeUsage.cliPath` | _(bundled)_ | Path to a custom `cli.py` (or its parent directory). Empty = use the bundled copy that ships with the extension. |
 | `claudeUsage.port` | `0` | Port for the local dashboard server. `0` = OS picks a free one. |
+| `claudeUsage.telemetry.enabled` | `true` | Send an anonymous sidebar-opening event when the editor allows usage telemetry. Set to `false` to opt out immediately. |
 
 ---
 
@@ -117,12 +119,9 @@ If none of those find anything, you'll get a friendly message in the sidebar —
 
 ## Privacy
 
-The extension only:
-- Reads local JSONL transcripts from `~/.claude/projects/` (and the Xcode coding-assistant directory on macOS, if present)
-- Runs a small HTTP server bound to `127.0.0.1` (localhost-only — never `0.0.0.0`) on a port the OS picks for you
-- Embeds that server's dashboard in a VS Code webview, which scans and refreshes every 30 seconds while the selected range includes today
+The extension reads local Claude Code transcripts and serves the dashboard on `127.0.0.1`. Your transcripts, token counts, costs, sessions, and projects stay on the machine running the extension. The webview loads Chart.js from jsDelivr and verifies its integrity.
 
-Usage data stays on your machine, and the extension sends no telemetry. The webview loads Chart.js from jsDelivr and checks its integrity.
+When usage telemetry is enabled, opening the official extension's sidebar sends a random install ID and editor environment to Aptabase in the EU. Disable `claudeUsage.telemetry.enabled` to opt out. The extension also respects the editor's usage telemetry setting. [See the fields and network requests in the privacy guide](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md).
 
 ---
 

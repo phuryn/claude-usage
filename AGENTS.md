@@ -98,6 +98,10 @@ The dashboard posts a rescan before its 30-second refresh when the range include
 
 The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from a CDN with Subresource Integrity.
 
+The cache hit-rate chart uses the filtered daily prompt-token totals. Its cache-write cost uses `rowCost` with the other token buckets zeroed, and the range share uses the same model rows and total as Est. Cost.
+
+The VS Code extension reports one opt-out, anonymous Aptabase event per visible sidebar opening. The extension host owns the event, and the dashboard page has no telemetry code. See [docs/privacy.md](docs/privacy.md) for the field allowlist, gates, and network requests.
+
 Client-side UI state (collapsed sections, the 24h update-check cache) is kept in **`localStorage`**, which is keyed by the page's origin. In the VS Code extension the dashboard is embedded as an **iframe at `http://127.0.0.1:<port>/`**, so that state only survives a window reload if the port is stable. The extension therefore remembers the last port in `workspaceState` and reuses it when it's still free (`resolveStablePort` in [vscode-extension/src/port-allocator.ts](vscode-extension/src/port-allocator.ts)) — don't revert that to a fresh `pickFreePort` every launch, or the panel silently loses its state each reload.
 
 ## Testing notes

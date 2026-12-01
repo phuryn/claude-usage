@@ -1,8 +1,8 @@
 {
   "name": "claude-usage-phuryn",
   "displayName": "Claude Code Usage by Paweł Huryn",
-  "description": "Embed your Claude Code usage dashboard (token counts, costs, sessions, projects) directly inside VS Code. Reads local JSONL transcripts, no API calls.",
-  "version": "1.5.11",
+  "description": "Embed your Claude Code usage dashboard (token counts, costs, sessions, projects) directly inside VS Code. Usage data stays on your machine.",
+  "version": "1.6.0",
   "publisher": "PawelHuryn",
   "author": {
     "name": "Paweł Huryn",
@@ -87,6 +87,12 @@
           "type": "number",
           "default": 0,
           "description": "Bind port for the dashboard server. 0 = auto-pick a free port."
+        },
+        "claudeUsage.telemetry.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Send an anonymous event when the dashboard sidebar opens. Respects the editor's usage telemetry setting. [Privacy details](https://github.com/phuryn/claude-usage/blob/main/docs/privacy.md)."
         }
       }
     }
