@@ -1290,6 +1290,65 @@ class TestRepairUnknownProjects(unittest.TestCase):
 
 
 class TestScanFileBoundaries(unittest.TestCase):
+    def test_parse_jsonl_file_counts_complete_final_object_at_eof(self):
+        with tempfile.TemporaryDirectory() as work:
+            transcript = Path(work) / "session.jsonl"
+            first = _make_assistant_record(message_id="first") + "\n"
+            second = _make_assistant_record(message_id="second")
+            for tail, expected_lines, expected_ids in (
+                (second, 2, ["first", "second"]),
+                (second[:-1], 1, ["first"]),
+                ("[]", 1, ["first"]),
+            ):
+                with self.subTest(tail=expected_ids, lines=expected_lines):
+                    transcript.write_bytes((first + tail).encode("utf-8"))
+                    _, turns, _, line_count = parse_jsonl_file(transcript)
+                    self.assertEqual(line_count, expected_lines)
+                    self.assertEqual([turn["message_id"] for turn in turns], expected_ids)
+
+    def test_scan_counts_complete_eof_record_once_across_later_append(self):
+        for already_scanned in (False, True):
+            for append_record in (False, True):
+                with self.subTest(already_scanned=already_scanned, append_record=append_record), \
+                     tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    transcript = root / "session.jsonl"
+                    db = root / "usage.db"
+
+                    def scan_fixture():
+                        return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                    def state():
+                        conn = get_db(db)
+                        try:
+                            lines = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                            turns = conn.execute("SELECT input_tokens FROM turns ORDER BY id").fetchall()
+                            session = conn.execute("SELECT total_input_tokens, turn_count FROM sessions").fetchone()
+                            return lines, [turn[0] for turn in turns], tuple(session)
+                        finally:
+                            conn.close()
+
+                    # Missing message IDs ensure cursor handling alone prevents a replay.
+                    transcript.write_bytes((_make_assistant_record(input_tokens=100) + "\n").encode("utf-8"))
+                    if already_scanned:
+                        scan_fixture()
+                    with transcript.open("ab") as f:
+                        f.write(_make_assistant_record(input_tokens=200).encode("utf-8"))
+                    self.assertEqual(scan_fixture()["turns"], 1 if already_scanned else 2)
+                    self.assertEqual(state(), (2, [100, 200], (300, 2)))
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+
+                    before_append = transcript.stat()
+                    with transcript.open("ab") as f:
+                        f.write(b"\n")
+                        if append_record:
+                            f.write(_make_assistant_record(input_tokens=300).encode("utf-8"))
+                    os.utime(transcript, ns=(before_append.st_atime_ns, before_append.st_mtime_ns))
+                    self.assertEqual(scan_fixture()["turns"], int(append_record))
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+                    expected = (3, [100, 200, 300], (600, 3)) if append_record else (2, [100, 200], (300, 2))
+                    self.assertEqual(state(), expected)
+
     def test_partial_final_line_is_ingested_once_after_completion(self):
         for already_scanned in (False, True):
             with self.subTest(already_scanned=already_scanned), tempfile.TemporaryDirectory() as work:
@@ -1307,14 +1366,12 @@ class TestScanFileBoundaries(unittest.TestCase):
                     scan_fixture()
                 with transcript.open("ab") as f:
                     f.write(second[:-5].encode("utf-8"))
-                before_partial_ns = transcript.stat().st_mtime_ns
-                os.utime(transcript, ns=(before_partial_ns, before_partial_ns + 2_000_000_000))
                 scan_fixture()
                 incomplete = transcript.stat()
                 if already_scanned:
-                    # The final JSON value is valid, but the writer has yet to terminate its line.
+                    # More bytes arrived, but the final object is still missing its closing brace.
                     with transcript.open("ab") as f:
-                        f.write(second[-5:].encode("utf-8"))
+                        f.write(second[-5:-1].encode("utf-8"))
                     os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
                     scan_fixture()
                 conn = get_db(db)
@@ -1325,7 +1382,7 @@ class TestScanFileBoundaries(unittest.TestCase):
                     conn.close()
 
                 with transcript.open("ab") as f:
-                    f.write(("\r\n" if already_scanned else second[-5:] + "\r\n").encode("utf-8"))
+                    f.write(((second[-1:] if already_scanned else second[-5:]) + "\r\n").encode("utf-8"))
                 os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
                 scan_fixture()
                 self.assertEqual(scan_fixture()["skipped"], 1)

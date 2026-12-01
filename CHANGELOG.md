@@ -13,7 +13,7 @@
 
 ### Scanner
 
-- Waited for the newline before marking a transcript record processed, so a later scan can ingest a record that was still being written.
+- Deferred unfinished transcript tails and preserved complete JSON records at end of file without a trailing newline.
 - Made simultaneous schema upgrades harmless when two connections add the same column.
 
 ### Packaging

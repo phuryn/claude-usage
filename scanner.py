@@ -522,9 +522,14 @@ def upsert_agents(conn, agents):
 
 
 def _complete_lines(stream):
+    """Yield terminated lines and a final JSON object even without a newline."""
     for line_number, line in enumerate(stream, 1):
         if not line.endswith("\n"):
-            break
+            try:
+                if not isinstance(json.loads(line), dict):
+                    break
+            except json.JSONDecodeError:
+                break
         yield line_number, line
 
 
@@ -907,7 +912,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
             (filepath,)
         ).fetchone()
 
-        # Size catches an appended newline even on filesystems with coarse mtimes.
+        # Size catches an append even on filesystems with coarse mtimes.
         if row and row["mtime"] == stat.st_mtime and row["size"] in (None, stat.st_size):
             skipped_files += 1
             continue
@@ -1066,7 +1071,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
                 print(f"  Warning: {e}")
 
             if line_count <= old_lines:
-                # The file changed without adding a complete line.
+                # The file changed without advancing the line cursor.
                 conn.execute("UPDATE processed_files SET mtime = ?, size = ? WHERE path = ?",
                              (stat.st_mtime, stat.st_size, filepath))
                 conn.commit()

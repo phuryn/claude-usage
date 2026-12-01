@@ -59,7 +59,7 @@ By default the scanner walks both `~/.claude/projects/` and the Xcode coding-ass
 
 - **`turns`** — one row per assistant API response. The source of truth for tokens and per-model attribution.
 - **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
-- **`processed_files`** — incremental-scan tracking `(path, mtime, lines, size)`. Matching metadata skips the file. Only newline-terminated lines count as processed, and file size detects appends even when the mtime stays the same.
+- **`processed_files`** — incremental-scan tracking `(path, mtime, lines, size)`. Matching metadata skips the file. The cursor counts newline-terminated lines and a final line that parses as a complete JSON object. File size detects appends even when the mtime stays the same.
 
 A conditional unique index on `turns.message_id` (where non-empty) lets `insert_turns` dedupe replays across rescans with `INSERT ... ON CONFLICT(message_id) DO UPDATE ... WHERE excluded.output_tokens > turns.output_tokens`: a replay is ignored, but a later record of a message first stored mid-stream replaces its partial counts. A query that should use that partial index must repeat its `WHERE` (`message_id IS NOT NULL AND message_id != ''`), or SQLite scans the table.
 
@@ -190,4 +190,4 @@ Now that the auto-tag workflow exists, formula bumps use the tag-tarball URL (`a
 
 [The weekly triage routine](.claude/commands/triage.md) reads open GitHub PRs and issues and local `DEV` history, then writes a classification report under `logs/triage-*.log`. The runner passes the snapshot as data to a classifier with no tools. The maintainer acts on the report in an interactive session.
 
-Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). To run the report on demand, use `/triage` in Claude Code or run [scripts/run-triage.ps1](scripts/run-triage.ps1) directly.
+Register the Windows Task Scheduler entry with [scripts/setup-weekly-triage.ps1](scripts/setup-weekly-triage.ps1). To run the report on demand, use `/triage` in Claude Code or run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-triage.ps1` from the repository root.

@@ -10,7 +10,7 @@
 #
 # What this does:
 #   - Registers a task named "claude-usage weekly triage" that invokes
-#     `powershell.exe -File scripts\run-triage.ps1` weekly at the given
+#     `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\run-triage.ps1` weekly at the given
 #     day + time, running only when the user is logged in (Interactive
 #     logon — no stored password, no service account).
 #   - The runner script logs to logs/triage-<timestamp>.log and rotates.

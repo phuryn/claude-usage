@@ -4,7 +4,7 @@ description: Classify open claude-usage PRs and issues in a local report for the
 
 # /triage — weekly claude-usage triage
 
-When invoked interactively without a snapshot, run `powershell.exe -NoProfile -File .\scripts\run-triage.ps1` from this repository and give the maintainer the path of the resulting `logs/triage-*.log` report. The runner also supplies the snapshot for scheduled runs.
+When invoked interactively without a snapshot, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-triage.ps1` from this repository and give the maintainer the path of the resulting `logs/triage-*.log` report. The runner also supplies the snapshot for scheduled runs.
 
 ## Task
 
