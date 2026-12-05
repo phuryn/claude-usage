@@ -166,6 +166,7 @@ Claude Code prices use known Claude models and their family names. Codex prices 
 | claude-fable-5, claude-mythos-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $20.00/MTok | $1.00/MTok |
 | claude-opus-5-5 | $4.00/MTok | $20.00/MTok | $5.00/MTok | $8.00/MTok | $0.20/MTok |
 | claude-opus-5, claude-opus-4-8 … 4-5 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $10.00/MTok | $0.50/MTok |
+| claude-opus-4-1, claude-opus-4 (retired) | $15.00/MTok | $75.00/MTok | $18.75/MTok | $30.00/MTok | $1.50/MTok |
 | claude-sonnet-5-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $4.00/MTok | $0.10/MTok |
 | claude-sonnet-5 | $2.00/MTok | $10.00/MTok | $2.50/MTok | $4.00/MTok | $0.20/MTok |
 | claude-sonnet-4-7 … 4-5 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $6.00/MTok | $0.30/MTok |

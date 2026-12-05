@@ -56,6 +56,20 @@ class TestGetPricing(unittest.TestCase):
         self.assertEqual(p["input"], 5.00)
         self.assertEqual(p["output"], 25.00)
 
+    def test_retired_opus_4_and_4_1_keep_their_own_price(self):
+        """Opus 4 and 4.1 ids must not fall back to the Opus 4.8 rate (#190)."""
+        for model in ("claude-opus-4-20250514", "claude-opus-4-0",
+                      "claude-opus-4-1", "claude-opus-4-1-20250805"):
+            p = get_pricing(model)
+            self.assertEqual(p["input"], 15.00, model)
+            self.assertEqual(p["output"], 75.00, model)
+            self.assertEqual(p["cache_read"], 1.50, model)
+            self.assertEqual(p["cache_write"], 18.75, model)
+        self.assertEqual(get_pricing("claude-opus-4-5-20251101")["input"], 5.00)
+        # Unlisted 4.x ids still take the "opus" family price.
+        self.assertEqual(get_pricing("claude-opus-4-8")["input"], 5.00)
+        self.assertEqual(get_pricing("claude-opus-4-9")["input"], 5.00)
+
     def test_claude_5_5_models_have_explicit_entries(self):
         """The 5.5 generation must not fall back to 4.x family prices: Opus 5.5
         read through the 'opus' fallback was priced at Opus 4.8's $0.50 cache
